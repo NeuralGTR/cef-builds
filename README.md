@@ -39,3 +39,8 @@ python3 -m unittest discover tests
 ```
 
 They need `zstd` and GNU tar (`brew install gnu-tar zstd`).
+
+## Licence
+
+The build scripts are under the [MIT licence](LICENSE). The archives they make are not: those carry the licences of CEF and
+Chromium, which are inside them.
