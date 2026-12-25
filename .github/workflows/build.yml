@@ -1,0 +1,72 @@
+name: Build
+
+# Chromium takes longer than the six hours a job may run, so a build is a chain of parts (part.yml).
+# Started by hand only.
+on:
+  workflow_dispatch:
+    inputs:
+      stop_after: { description: "Minutes after which a part stops compiling (empty: 295)", default: "" }
+      from_run: { description: "Go on from the tree of this run", default: "" }
+      from_part: { description: "and of this part of it", default: "" }
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: build
+
+jobs:
+  part-1:
+    uses: ./.github/workflows/part.yml
+    with:
+      part: 1
+      stop_after: ${{ inputs.stop_after }}
+      from_run: ${{ inputs.from_run }}
+      previous: ${{ inputs.from_part }}
+  part-2:
+    needs: part-1
+    if: needs.part-1.outputs.state == 'running'
+    uses: ./.github/workflows/part.yml
+    with: { part: 2, previous: "1", stop_after: "${{ inputs.stop_after }}" }
+  part-3:
+    needs: part-2
+    if: needs.part-2.outputs.state == 'running'
+    uses: ./.github/workflows/part.yml
+    with: { part: 3, previous: "2", stop_after: "${{ inputs.stop_after }}" }
+  part-4:
+    needs: part-3
+    if: needs.part-3.outputs.state == 'running'
+    uses: ./.github/workflows/part.yml
+    with: { part: 4, previous: "3", stop_after: "${{ inputs.stop_after }}" }
+  part-5:
+    needs: part-4
+    if: needs.part-4.outputs.state == 'running'
+    uses: ./.github/workflows/part.yml
+    with: { part: 5, previous: "4", stop_after: "${{ inputs.stop_after }}" }
+  part-6:
+    needs: part-5
+    if: needs.part-5.outputs.state == 'running'
+    uses: ./.github/workflows/part.yml
+    with: { part: 6, previous: "5", stop_after: "${{ inputs.stop_after }}" }
+  part-7:
+    needs: part-6
+    if: needs.part-6.outputs.state == 'running'
+    uses: ./.github/workflows/part.yml
+    with: { part: 7, previous: "6", stop_after: "${{ inputs.stop_after }}" }
+  part-8:
+    needs: part-7
+    if: needs.part-7.outputs.state == 'running'
+    uses: ./.github/workflows/part.yml
+    with: { part: 8, previous: "7", stop_after: "${{ inputs.stop_after }}" }
+  # The chain ended without an archive when its last part was still compiling.
+  done:
+    needs: [part-1, part-2, part-3, part-4, part-5, part-6, part-7, part-8]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          STATES: ${{ join(needs.*.outputs.state, ' ') }}
+        run: |
+          echo "Parts: $STATES"
+          [[ " $STATES " == *" finished "* ]]

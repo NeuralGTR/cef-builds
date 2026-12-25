@@ -1,0 +1,73 @@
+name: One part of a build
+
+# One job of the chain in build.yml. It fetches the sources or takes over the tree of the part before,
+# compiles until its time is up, and hands the tree on or makes the archive.
+on:
+  workflow_call:
+    inputs:
+      part: { type: number, required: true }
+      stop_after: { type: string, default: "" }
+      # The part whose tree this one takes over (none: it fetches the sources), and its run when that is another one.
+      previous: { type: string, default: "" }
+      from_run: { type: string, default: "" }
+    outputs:
+      state: { value: "${{ jobs.build.outputs.state }}" }
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build:
+    name: Compile
+    runs-on: xcode-27
+    timeout-minutes: 360
+    outputs:
+      state: ${{ steps.compile.outputs.state }}
+    env:
+      STOP_AFTER_MINUTES: ${{ inputs.stop_after }}
+      GOES_ON: ${{ inputs.previous != '' }}
+    steps:
+      - run: echo "JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false }
+      # Chromium's tools don't follow the newest Python at once.
+      - uses: actions/setup-python@v7
+        with: { python-version: "3.13" }
+      - run: python3 build.py prepare
+      - if: env.GOES_ON == 'false'
+        run: python3 build.py fetch
+      - if: env.GOES_ON == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: tree-${{ inputs.previous }}
+          path: ${{ runner.temp }}/packed-tree
+          run-id: ${{ inputs.from_run || github.run_id }}
+          github-token: ${{ github.token }}
+      - if: env.GOES_ON == 'true'
+        run: python3 build.py unpack
+      - id: compile
+        run: python3 build.py compile
+      - if: steps.compile.outputs.state == 'finished'
+        run: python3 build.py check
+      - if: steps.compile.outputs.state == 'finished'
+        run: python3 build.py package
+      - if: steps.compile.outputs.state == 'finished'
+        uses: actions/upload-artifact@v7
+        with:
+          name: cef-macosarm64
+          path: ${{ runner.temp }}/result/
+          if-no-files-found: error
+          retention-days: 90
+      # Also when compiling failed, so that a repaired run can go on from here.
+      - if: "!cancelled() && (steps.compile.outputs.state == 'running' || steps.compile.outputs.state == 'failed')"
+        run: python3 build.py pack
+      - if: "!cancelled() && (steps.compile.outputs.state == 'running' || steps.compile.outputs.state == 'failed')"
+        uses: actions/upload-artifact@v7
+        with:
+          name: tree-${{ inputs.part }}
+          path: ${{ runner.temp }}/packed-tree/
+          compression-level: 0
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 5

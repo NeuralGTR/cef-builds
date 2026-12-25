@@ -1,0 +1,35 @@
+name: Publish
+
+# Puts the archive of a finished build into a release named after its version. Started by hand, once the
+# archive has been tried.
+on:
+  workflow_dispatch:
+    inputs:
+      run: { description: "The run of Build whose archive is published", required: true }
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@v8
+        with:
+          name: cef-macosarm64
+          path: result
+          run-id: ${{ inputs.run }}
+          github-token: ${{ github.token }}
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          version="$(cat VERSION)"
+          (cd result && sha256sum --check ./*.sha256 && test -f "cef_binary_${version}_macosarm64_minimal.tar.bz2")
+          # An existing release makes this fail: a published file is never replaced.
+          gh release create "$version" --target "$GITHUB_SHA" --title "CEF $version" --notes-file RELEASE.md result/*
