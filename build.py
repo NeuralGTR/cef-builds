@@ -300,4 +300,6 @@ STEPS = {
 if __name__ == "__main__":
     if len(sys.argv) != 2 or sys.argv[1] not in STEPS:
         sys.exit(__doc__)
+    # CEF's own scripts look for depot_tools there.
+    os.environ["PATH"] = f"{TREE / 'depot_tools'}{os.pathsep}{os.environ['PATH']}"
     STEPS[sys.argv[1]]()
