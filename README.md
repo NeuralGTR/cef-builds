@@ -29,7 +29,8 @@ Xcode: see CEF's [branches and building](https://chromiumembedded.github.io/cef/
 
 ## Patents
 
-H.264 and AAC are covered by patents in some countries. These files come without a patent licence; whoever distributes them
+H.264, AAC and HEVC are covered by patents in some countries. No HEVC decoder is in these files, but the settings also let Chromium play
+HEVC with the decoder of macOS. These files come without a patent licence; whoever distributes them
 has to find out whether one is needed.
 
 ## Tests
