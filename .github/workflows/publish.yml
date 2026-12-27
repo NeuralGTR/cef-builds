@@ -1,14 +1,23 @@
 name: Publish
 
-# Puts the archive of a finished build into a release named after its version. Started by hand, once the
-# archive has been tried.
+# Puts the archive of a finished build into the release named after its version, beside those of other systems. Started by
+# hand for each, once the archive has been tried.
 on:
   workflow_dispatch:
     inputs:
+      system:
+        description: "Its system"
+        type: choice
+        required: true
+        options: [macosarm64, macosx64, windows64, windowsarm64, linux64, linuxarm64]
       run: { description: "The run of Build whose archive is published", required: true }
 
 permissions:
   contents: read
+
+# Two at once would both make the release.
+concurrency:
+  group: publish
 
 jobs:
   publish:
@@ -21,15 +30,18 @@ jobs:
         with: { persist-credentials: false }
       - uses: actions/download-artifact@v8
         with:
-          name: cef-macosarm64
+          name: cef-${{ inputs.system }}
           path: result
           run-id: ${{ inputs.run }}
           github-token: ${{ github.token }}
       - env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          SYSTEM: ${{ inputs.system }}
         run: |
           version="$(cat VERSION)"
-          (cd result && sha256sum --check ./*.sha256 && test -f "cef_binary_${version}_macosarm64_minimal.tar.bz2")
-          # An existing release makes this fail: a published file is never replaced.
-          gh release create "$version" --target "$GITHUB_SHA" --title "CEF $version" --notes-file RELEASE.md result/*
+          (cd result && sha256sum --check ./*.sha256 && test -f "cef_binary_${version}_${SYSTEM}_minimal.tar.bz2")
+          gh release view "$version" > /dev/null ||
+            gh release create "$version" --target "$GITHUB_SHA" --title "CEF $version" --notes-file RELEASE.md
+          # A file that is there already makes this fail: a published one is never replaced.
+          gh release upload "$version" result/*

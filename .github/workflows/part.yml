@@ -5,6 +5,7 @@ name: One part of a build
 on:
   workflow_call:
     inputs:
+      system: { type: string, required: true }
       part: { type: number, required: true }
       stop_after: { type: string, default: "" }
       # The part whose tree this one takes over (none: it fetches the sources), and its run when that is another one.
@@ -20,11 +21,15 @@ permissions:
 jobs:
   build:
     name: Compile
-    runs-on: xcode-27
+    # Windows and Linux for ARM are built on x64: Google gives out no compiler that runs on theirs.
+    runs-on: ${{ startsWith(inputs.system, 'macos') && 'xcode-27' || startsWith(inputs.system, 'windows') && 'windows-2022' || 'ubuntu-24.04' }}
     timeout-minutes: 360
     outputs:
       state: ${{ steps.compile.outputs.state }}
+    defaults:
+      run: { shell: bash }
     env:
+      CEF_SYSTEM: ${{ inputs.system }}
       STOP_AFTER_MINUTES: ${{ inputs.stop_after }}
       GOES_ON: ${{ inputs.previous != '' }}
     steps:
@@ -34,39 +39,39 @@ jobs:
       # Chromium's tools don't follow the newest Python at once.
       - uses: actions/setup-python@v7
         with: { python-version: "3.13" }
-      - run: python3 build.py prepare
+      - run: python build.py prepare
       - if: env.GOES_ON == 'false'
-        run: python3 build.py fetch
+        run: python build.py fetch
       - if: env.GOES_ON == 'true'
         uses: actions/download-artifact@v8
         with:
           name: tree-${{ inputs.previous }}
-          path: ${{ runner.temp }}/packed-tree
+          path: ${{ env.PACKED }}
           run-id: ${{ inputs.from_run || github.run_id }}
           github-token: ${{ github.token }}
       - if: env.GOES_ON == 'true'
-        run: python3 build.py unpack
+        run: python build.py unpack
       - id: compile
-        run: python3 build.py compile
+        run: python build.py compile
       - if: steps.compile.outputs.state == 'finished'
-        run: python3 build.py check
+        run: python build.py check
       - if: steps.compile.outputs.state == 'finished'
-        run: python3 build.py package
+        run: python build.py package
       - if: steps.compile.outputs.state == 'finished'
         uses: actions/upload-artifact@v7
         with:
-          name: cef-macosarm64
-          path: ${{ runner.temp }}/result/
+          name: cef-${{ inputs.system }}
+          path: ${{ env.RESULT }}
           if-no-files-found: error
           retention-days: 90
       # Also when compiling failed, so that a repaired run can go on from here.
       - if: "!cancelled() && (steps.compile.outputs.state == 'running' || steps.compile.outputs.state == 'failed')"
-        run: python3 build.py pack
+        run: python build.py pack
       - if: "!cancelled() && (steps.compile.outputs.state == 'running' || steps.compile.outputs.state == 'failed')"
         uses: actions/upload-artifact@v7
         with:
           name: tree-${{ inputs.part }}
-          path: ${{ runner.temp }}/packed-tree/
+          path: ${{ env.PACKED }}
           compression-level: 0
           overwrite: true
           if-no-files-found: error

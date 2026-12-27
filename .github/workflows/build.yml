@@ -1,25 +1,33 @@
 name: Build
 
-# Chromium takes longer than the six hours a job may run, so a build is a chain of parts (part.yml).
+# Chromium takes longer than the six hours a job may run, so a build is a chain of parts (part.yml), for one system.
 # Started by hand only.
 on:
   workflow_dispatch:
     inputs:
-      stop_after: { description: "Minutes after which a part stops compiling (empty: 295)", default: "" }
+      system:
+        description: "For which system"
+        type: choice
+        required: true
+        options: [macosarm64, macosx64, windows64, windowsarm64, linux64, linuxarm64]
+      stop_after: { description: "Minutes after which a part stops compiling (empty: as in build.py)", default: "" }
       from_run: { description: "Go on from the tree of this run", default: "" }
       from_part: { description: "and of this part of it", default: "" }
+
+run-name: Build ${{ inputs.system }}
 
 permissions:
   contents: read
   actions: read
 
 concurrency:
-  group: build
+  group: build-${{ inputs.system }}
 
 jobs:
   part-1:
     uses: ./.github/workflows/part.yml
     with:
+      system: ${{ inputs.system }}
       part: 1
       stop_after: ${{ inputs.stop_after }}
       from_run: ${{ inputs.from_run }}
@@ -28,40 +36,70 @@ jobs:
     needs: part-1
     if: needs.part-1.outputs.state == 'running'
     uses: ./.github/workflows/part.yml
-    with: { part: 2, previous: "1", stop_after: "${{ inputs.stop_after }}" }
+    with: { system: "${{ inputs.system }}", part: 2, previous: "1", stop_after: "${{ inputs.stop_after }}" }
   part-3:
     needs: part-2
     if: needs.part-2.outputs.state == 'running'
     uses: ./.github/workflows/part.yml
-    with: { part: 3, previous: "2", stop_after: "${{ inputs.stop_after }}" }
+    with: { system: "${{ inputs.system }}", part: 3, previous: "2", stop_after: "${{ inputs.stop_after }}" }
   part-4:
     needs: part-3
     if: needs.part-3.outputs.state == 'running'
     uses: ./.github/workflows/part.yml
-    with: { part: 4, previous: "3", stop_after: "${{ inputs.stop_after }}" }
+    with: { system: "${{ inputs.system }}", part: 4, previous: "3", stop_after: "${{ inputs.stop_after }}" }
   part-5:
     needs: part-4
     if: needs.part-4.outputs.state == 'running'
     uses: ./.github/workflows/part.yml
-    with: { part: 5, previous: "4", stop_after: "${{ inputs.stop_after }}" }
+    with: { system: "${{ inputs.system }}", part: 5, previous: "4", stop_after: "${{ inputs.stop_after }}" }
   part-6:
     needs: part-5
     if: needs.part-5.outputs.state == 'running'
     uses: ./.github/workflows/part.yml
-    with: { part: 6, previous: "5", stop_after: "${{ inputs.stop_after }}" }
+    with: { system: "${{ inputs.system }}", part: 6, previous: "5", stop_after: "${{ inputs.stop_after }}" }
   part-7:
     needs: part-6
     if: needs.part-6.outputs.state == 'running'
     uses: ./.github/workflows/part.yml
-    with: { part: 7, previous: "6", stop_after: "${{ inputs.stop_after }}" }
+    with: { system: "${{ inputs.system }}", part: 7, previous: "6", stop_after: "${{ inputs.stop_after }}" }
   part-8:
     needs: part-7
     if: needs.part-7.outputs.state == 'running'
     uses: ./.github/workflows/part.yml
-    with: { part: 8, previous: "7", stop_after: "${{ inputs.stop_after }}" }
+    with: { system: "${{ inputs.system }}", part: 8, previous: "7", stop_after: "${{ inputs.stop_after }}" }
+  part-9:
+    needs: part-8
+    if: needs.part-8.outputs.state == 'running'
+    uses: ./.github/workflows/part.yml
+    with: { system: "${{ inputs.system }}", part: 9, previous: "8", stop_after: "${{ inputs.stop_after }}" }
+  part-10:
+    needs: part-9
+    if: needs.part-9.outputs.state == 'running'
+    uses: ./.github/workflows/part.yml
+    with: { system: "${{ inputs.system }}", part: 10, previous: "9", stop_after: "${{ inputs.stop_after }}" }
+  part-11:
+    needs: part-10
+    if: needs.part-10.outputs.state == 'running'
+    uses: ./.github/workflows/part.yml
+    with: { system: "${{ inputs.system }}", part: 11, previous: "10", stop_after: "${{ inputs.stop_after }}" }
+  part-12:
+    needs: part-11
+    if: needs.part-11.outputs.state == 'running'
+    uses: ./.github/workflows/part.yml
+    with: { system: "${{ inputs.system }}", part: 12, previous: "11", stop_after: "${{ inputs.stop_after }}" }
+  part-13:
+    needs: part-12
+    if: needs.part-12.outputs.state == 'running'
+    uses: ./.github/workflows/part.yml
+    with: { system: "${{ inputs.system }}", part: 13, previous: "12", stop_after: "${{ inputs.stop_after }}" }
+  part-14:
+    needs: part-13
+    if: needs.part-13.outputs.state == 'running'
+    uses: ./.github/workflows/part.yml
+    with: { system: "${{ inputs.system }}", part: 14, previous: "13", stop_after: "${{ inputs.stop_after }}" }
   # The chain ended without an archive when its last part was still compiling.
   done:
-    needs: [part-1, part-2, part-3, part-4, part-5, part-6, part-7, part-8]
+    needs: [part-1, part-2, part-3, part-4, part-5, part-6, part-7, part-8, part-9, part-10, part-11, part-12, part-13, part-14]
     if: always()
     runs-on: ubuntu-24.04
     steps:

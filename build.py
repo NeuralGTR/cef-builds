@@ -5,6 +5,7 @@
 
 `compile` stops by itself before the job's time is up. `pack` then puts the whole tree into files, and the next job goes
 on after `unpack`. README.md says how the jobs hang together. Only the standard library is used.
+CEF_SYSTEM says for which system (SYSTEMS, below).
 """
 
 import hashlib
@@ -12,31 +13,66 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
 import urllib.request
 from pathlib import Path
+from typing import NamedTuple
 
 HERE = Path(__file__).resolve().parent
-# The same folder in every job: the build files name it.
-TREE = Path(os.environ.get("CEF_TREE", Path.home() / "cef-tree"))
-TEMP = Path(os.environ.get("RUNNER_TEMP", "/tmp"))
+WINDOWS = sys.platform == "win32"
+LINUX = sys.platform == "linux"
+
+
+class System(NamedTuple):
+    """What CEF calls a system and its processor, and what its own scripts want to hear for it."""
+
+    host: str  # the machine it is built on; the processor may be another one
+    cpu: str  # GN's name
+    setting: str  # has CEF write the build files for this processor on a machine with another one
+
+
+SYSTEMS = {
+    "macosarm64": System("darwin", "arm64", "CEF_ENABLE_ARM64"),
+    "macosx64": System("darwin", "x64", "CEF_ENABLE_AMD64"),
+    "windows64": System("win32", "x64", "CEF_ENABLE_AMD64"),
+    "windowsarm64": System("win32", "arm64", "CEF_ENABLE_ARM64"),
+    "linux64": System("linux", "x64", "CEF_ENABLE_AMD64"),
+    "linuxarm64": System("linux", "arm64", "CEF_ENABLE_ARM64"),
+}
+PLATFORM = os.environ.get("CEF_SYSTEM") or "macosarm64"
+if PLATFORM not in SYSTEMS:
+    sys.exit(f"CEF_SYSTEM is none of {', '.join(SYSTEMS)}: {PLATFORM!r}")
+SYSTEM = SYSTEMS[PLATFORM]
+
+# The same folder in every job: the build files name it. A short one on Windows, whose programs stop at 260 letters.
+TREE = Path(os.environ.get("CEF_TREE") or ("C:/cef" if WINDOWS else Path.home() / "cef-tree"))
+# On Windows GitHub's own folder for this is on a second, small disk.
+TEMP = Path("C:/cef-temp" if WINDOWS else os.environ.get("RUNNER_TEMP", "/tmp"))
 PACKED = TEMP / "packed-tree"
 RESULT = TEMP / "result"
 
 SOURCE = TREE / "chromium" / "src"
-PLATFORM = "macosarm64"
-CONFIG = "Release_GN_arm64"
-ARCH_FLAG = "--arm64-build"
-ARCH_SETTING = "CEF_ENABLE_ARM64"
+CONFIG = f"Release_GN_{SYSTEM.cpu}"
+ARCH_FLAG = f"--{SYSTEM.cpu}-build"
 OUT = SOURCE / "out" / CONFIG
-NINJA = SOURCE / "third_party" / "ninja" / "ninja"
-TARGET = "cefclient"  # what CEF's make_distrib.py takes the framework from
+NINJA = SOURCE / "third_party" / "ninja" / ("ninja.exe" if WINDOWS else "ninja")
+# What CEF's automate-git.py builds before its make_distrib.py packs it.
+TARGETS = ["cefclient", *{"win32": ["bootstrap", "bootstrapc"], "linux": ["chrome_sandbox"]}.get(SYSTEM.host, [])]
 
 # CEF's branch 8127 is made for this Xcode. Its path is in every compile command, so it gets a fixed one.
 XCODE = os.environ.get("XCODE_VERSION", "27.0")
 XCODE_PATH = Path("/Applications/Xcode-build.app")
+
+# And for this Windows SDK, which GitHub's machines don't have. Microsoft's installer is taken only with Microsoft's signature.
+WINDOWS_SDK = "10.0.28000.0"
+WINDOWS_SDK_SETUP = (
+    "https://download.microsoft.com/download/38ab8f6d-3676-4860-ae84-3361308b9d7f/"
+    "KIT_BUNDLE_WINDOWSSDK_MEDIACREATION/winsdksetup.exe"
+)
+WINDOWS_SDK_PARTS = ["DesktopCPPx86", "DesktopCPPx64", "DesktopCPParm64", "WindowsDesktopDebuggers"]
 
 ARGS = {
     "is_official_build": "true",
@@ -44,13 +80,18 @@ ARGS = {
     "ffmpeg_branding": "Chrome",
     "symbol_level": "0",
     "treat_warnings_as_errors": "false",
+    # Built against Debian's old libraries, so that it runs on older systems too, and for another processor at all.
+    **({"use_sysroot": "true"} if SYSTEM.host == "linux" else {}),
 }
 # FFmpeg compiles these only with the settings above, so they show that the formats are in.
 DECODERS = ["libavcodec/h264dec.c", "libavcodec/aac/aacdec_float.c"]
 # Test pages, a good part of the tree, which CEF doesn't build.
 UNUSED = ["third_party/blink/web_tests", "chrome/test/data", "content/test/data"]
 
-STOP_AFTER_MINUTES = int(os.environ.get("STOP_AFTER_MINUTES") or 295)
+# Windows needs longer to put the tree into files, which has to fit into the six hours too.
+STOP_AFTER_MINUTES = int(os.environ.get("STOP_AFTER_MINUTES") or (270 if WINDOWS else 295))
+# The tree grew to 45 GB on a Mac, and some of its packed files lie beside it for a while.
+NEEDED = 60e9
 PART_SIZE = "1024m"
 
 
@@ -71,9 +112,21 @@ def give(name, value):
             out.write(f"{name}={value}\n")
 
 
+def remove(folder):
+    """Deletes a folder. On Windows that needs a hand with files that are read-only, as Git's are."""
+
+    def writable(do, path, _):
+        os.chmod(path, stat.S_IWRITE)
+        do(path)
+
+    if Path(folder).exists():
+        shutil.rmtree(folder, onexc=writable)
+
+
 def space():
     free = shutil.disk_usage(TREE if TREE.exists() else TREE.parent).free
     print(f"Free on the disk: {free / 1e9:.0f} GB", flush=True)
+    return free
 
 
 def parse_version(text):
@@ -93,11 +146,23 @@ def archive_name():
     return f"cef_binary_{version()[0]}_{PLATFORM}_minimal.tar.bz2"
 
 
-def prepare():
-    """Keeps one Xcode and frees the disk of what this build doesn't need."""
-    if not os.environ.get("GITHUB_ACTIONS"):
-        sys.exit("This deletes other Xcodes and tools: only for GitHub's machines.")
-    space()
+def unneeded():
+    """What this build doesn't need and GitHub's machines have a lot of."""
+    home = Path.home()
+    folders = {
+        "darwin": [home / "Library/Android", home / ".dotnet"],
+        "linux": [
+            "/usr/local/lib/android", "/usr/share/dotnet", "/opt/ghc", "/usr/local/.ghcup", "/usr/share/swift",
+            "/usr/local/share/powershell", "/opt/az", "/opt/google",
+        ],
+        "win32": ["C:/Android", "C:/Program Files (x86)/Android", "C:/ghcup", "C:/Program Files/dotnet", "C:/Miniconda"],
+    }[SYSTEM.host]  # fmt: skip
+    cache = os.environ.get("RUNNER_TOOL_CACHE")
+    return [Path(f) for f in folders] + ([p for p in Path(cache).iterdir() if p.name != "Python"] if cache else [])
+
+
+def prepare_mac():
+    """Keeps one Xcode."""
     wanted = Path(f"/Applications/Xcode_{XCODE}.app")
     if not wanted.exists():
         sys.exit(f"No Xcode {XCODE} here, only: {sorted(p.name for p in Path('/Applications').glob('Xcode*'))}")
@@ -111,15 +176,67 @@ def prepare():
     run("sudo", "mdutil", "-a", "-i", "off", check=False)
     run("xcrun", "simctl", "delete", "all", check=False)
     run("sudo", "xcrun", "simctl", "runtime", "delete", "all", check=False)
-    unneeded = [Path.home() / "Library/Android", Path.home() / ".dotnet"]
-    if cache := os.environ.get("RUNNER_TOOL_CACHE"):
-        unneeded += [p for p in Path(cache).iterdir() if p.name != "Python"]
-    for folder in unneeded:
-        run("sudo", "rm", "-rf", folder)
     missing = [package for tool, package in {"gtar": "gnu-tar", "zstd": "zstd"}.items() if not shutil.which(tool)]
     if missing:
         run("brew", "install", *missing)
+
+
+def prepare_windows():
+    """Installs the Windows SDK, and has Git leave files as they are."""
+    for key, value in {"core.autocrlf": "false", "core.filemode": "false", "core.longpaths": "true"}.items():
+        run("git", "config", "--global", key, value)
+    kits = Path("C:/Program Files (x86)/Windows Kits/10")
+    if not (kits / "Include" / WINDOWS_SDK).exists():
+        TEMP.mkdir(parents=True, exist_ok=True)
+        setup = TEMP / "winsdksetup.exe"
+        with urllib.request.urlopen(WINDOWS_SDK_SETUP, timeout=60) as reply:
+            setup.write_bytes(reply.read())
+        look = (
+            f"$s = Get-AuthenticodeSignature -LiteralPath '{setup}';"
+            "\"$($s.Status)|$($s.SignerCertificate.GetNameInfo('SimpleName', $false))\""
+        )
+        signed = answer("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", look)
+        if signed != "Valid|Microsoft Corporation":
+            sys.exit(f"The Windows SDK's installer isn't signed by Microsoft: {signed}")
+        parts = [f"OptionId.{part}" for part in WINDOWS_SDK_PARTS]
+        run(setup, "/features", *parts, "/quiet", "/norestart", "/ceip", "off")
+    if not (kits / "Include" / WINDOWS_SDK).exists() or not (kits / "Debuggers").exists():
+        sys.exit(f"The Windows SDK {WINDOWS_SDK} with its debuggers isn't there")
+
+
+def prepare():
+    """Frees the disk of what this build doesn't need, and gets what it needs."""
+    if not os.environ.get("GITHUB_ACTIONS"):
+        sys.exit("This deletes other Xcodes and tools: only for GitHub's machines.")
+    if sys.platform != SYSTEM.host:
+        sys.exit(f"{PLATFORM} is built on {SYSTEM.host}, not on {sys.platform}")
     space()
+    for folder in unneeded():
+        if WINDOWS:
+            shutil.rmtree(folder, ignore_errors=True)
+        else:
+            run("sudo", "rm", "-rf", folder)
+    if WINDOWS:
+        prepare_windows()
+    elif not LINUX:
+        prepare_mac()
+    # Where the workflow finds what the later steps make.
+    with open(os.environ["GITHUB_ENV"], "a") as env:
+        env.write(f"PACKED={PACKED}\nRESULT={RESULT}\n")
+    if space() < NEEDED:
+        sys.exit(f"The disk has too little room: a build needs {NEEDED / 1e9:.0f} GB")
+
+
+def libraries():
+    """What Chromium is built with on Linux, as its own script installs it. Each job is on a new machine."""
+    if LINUX:
+        script = SOURCE / "build/install-build-deps.py"
+        run("sudo", sys.executable, script, "--no-prompt", "--no-arm", "--no-chromeos-fonts", "--no-syms")
+
+
+def python():
+    """The Python that CEF's scripts are run with: on Windows the one of depot_tools, as automate-git.py does."""
+    return TREE / "depot_tools/python3.bat" if WINDOWS else sys.executable
 
 
 def fetch():
@@ -135,16 +252,19 @@ def fetch():
         f"--branch={branch}", f"--checkout={commit}", ARCH_FLAG,
         "--no-chromium-history", "--with-pgo-profiles", "--no-debug-build", "--no-build", "--no-distrib",
     )  # fmt: skip
-    shutil.rmtree(TREE / "cef", ignore_errors=True)  # a second copy; the one in SOURCE is built
-    got = answer(sys.executable, SOURCE / "cef/tools/cef_version.py", "current")
+    remove(TREE / "cef")  # a second copy; the one in SOURCE is built
+    got = answer(python(), SOURCE / "cef/tools/cef_version.py", "current")
     if got != name:
         sys.exit(f"The checkout is {got}, not {name}")
     settings = {
         "GN_DEFINES": " ".join(f"{key}={value}" for key, value in ARGS.items()),
         "GN_OUT_CONFIGS": CONFIG,
-        ARCH_SETTING: "1",
+        SYSTEM.setting: "1",
+        # The tools that run while building are for this machine's processor, and those need its libraries too.
+        **({"CEF_INSTALL_SYSROOT": "amd64,arm64" if SYSTEM.cpu == "arm64" else "amd64"} if LINUX else {}),
     }
-    run(sys.executable, "tools/gclient_hook.py", cwd=SOURCE / "cef", env=settings)
+    libraries()
+    run(python(), "tools/gclient_hook.py", cwd=SOURCE / "cef", env=settings)
     print((OUT / "args.gn").read_text())
     planned = "\n".join(p.read_text() for p in (OUT / "obj/third_party/ffmpeg").rglob("*.ninja"))
     for source in DECODERS:
@@ -156,7 +276,7 @@ def fetch():
 
 def buildable():
     """Whether ninja finds every file it needs, without building."""
-    dry = subprocess.run([NINJA, "-C", OUT, "-n", TARGET], check=False, stdout=subprocess.DEVNULL)
+    dry = subprocess.run([NINJA, "-C", OUT, "-n", *TARGETS], check=False, stdout=subprocess.DEVNULL)
     return dry.returncode == 0
 
 
@@ -175,16 +295,18 @@ def drop_unused():
             now.rename(before)
         if not buildable():
             sys.exit("ninja can't build this tree")
-    shutil.rmtree(aside, ignore_errors=True)
+    remove(aside)
 
 
 def compile_until(command, seconds, patience=600):
     """Runs a command: "finished", "failed", or "running" when the time was up and it was stopped."""
-    process = subprocess.Popen([str(c) for c in command])
+    # On Windows only a group of its own can be told to stop, as somebody at the keyboard would.
+    group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS else {}
+    process = subprocess.Popen([str(c) for c in command], **group)
     try:
         return "finished" if process.wait(timeout=max(seconds, 0)) == 0 else "failed"
     except subprocess.TimeoutExpired:
-        process.send_signal(signal.SIGTERM)
+        process.send_signal(signal.CTRL_BREAK_EVENT if WINDOWS else signal.SIGTERM)
     try:
         process.wait(timeout=patience)
     except subprocess.TimeoutExpired:
@@ -195,11 +317,12 @@ def compile_until(command, seconds, patience=600):
 
 def compile_tree():
     started = int(os.environ.get("JOB_STARTED") or time.time())
+    libraries()
     left = started + STOP_AFTER_MINUTES * 60 - time.time()
     print(f"Compiling for at most {left / 60:.0f} minutes", flush=True)
     os.environ["NINJA_STATUS"] = "[%p %f/%t %e] "
     os.environ["DEPOT_TOOLS_UPDATE"] = "0"
-    state = compile_until([NINJA, "-C", OUT, TARGET], left)
+    state = compile_until([NINJA, "-C", OUT, *TARGETS], left)
     space()
     give("state", state)
     if state == "failed":
@@ -207,9 +330,9 @@ def compile_tree():
 
 
 def check():
-    built = {p.name for p in (OUT / "obj/third_party/ffmpeg").rglob("*.o")}
+    built = {p.name for p in (OUT / "obj/third_party/ffmpeg").rglob("*.obj" if WINDOWS else "*.o")}
     for source in DECODERS:
-        if f"{Path(source).stem}.o" not in built:
+        if f"{Path(source).stem}.{'obj' if WINDOWS else 'o'}" not in built:
             sys.exit(f"{source} wasn't compiled")
         print(f"In the build: {source}")
 
@@ -222,24 +345,28 @@ def digest(path):
 def package():
     """CEF's own "minimal" archive, under its official name, with its SHA-256 and its settings."""
     made = TREE / "distrib"
-    shutil.rmtree(made, ignore_errors=True)
-    shutil.rmtree(RESULT, ignore_errors=True)
+    remove(made)
+    remove(RESULT)
     made.mkdir()
-    RESULT.mkdir()
+    RESULT.mkdir(parents=True)
     run(
-        sys.executable, "make_distrib.py", f"--output-dir={made}", "--ninja-build", ARCH_FLAG,
+        python(), "make_distrib.py", f"--output-dir={made}", "--ninja-build", ARCH_FLAG,
         "--minimal", "--no-symbols", "--no-docs",
         cwd=SOURCE / "cef/tools", env={"CEF_ARCHIVE_FORMAT": "tar.bz2", "DEPOT_TOOLS_UPDATE": "0"},
     )  # fmt: skip
     name = archive_name()
     shutil.move(made / name, RESULT / name)
     shutil.copy(OUT / "args.gn", RESULT / f"{name}.args.gn")
-    (RESULT / f"{name}.sha256").write_text(f"{digest(RESULT / name)}  {name}\n")
-    run("ls", "-l", RESULT)
+    (RESULT / f"{name}.sha256").write_text(f"{digest(RESULT / name)}  {name}\n", newline="\n")
+    for file in sorted(RESULT.iterdir()):
+        print(f"{file.stat().st_size:>12} {file.name}")
 
 
-def tar():
-    return shutil.which("gtar") or "tar"
+def tool(name):
+    """GNU's tar and split: a Mac's own are others, and Windows finds another tar before Git's."""
+    if WINDOWS:
+        return Path("C:/Program Files/Git/usr/bin") / f"{name}.exe"
+    return shutil.which(f"g{name}") or name
 
 
 def pipe(*commands):
@@ -259,16 +386,16 @@ def pipe(*commands):
 
 def pack():
     """Puts the tree into files of 1 GB, deleting what is packed: the disk has no room for both."""
-    shutil.rmtree(PACKED, ignore_errors=True)
+    remove(PACKED)
     PACKED.mkdir(parents=True)
     pipe(
         # posix keeps fractions of a second in the files' times, which ninja compares.
-        [tar(), "--format=posix", "--remove-files", "-C", TREE.parent, "-cf", "-", TREE.name],
+        [tool("tar"), "--format=posix", "--remove-files", "-C", TREE.parent.as_posix(), "-cf", "-", TREE.name],
         ["zstd", "-q", "-T0", "-10", "--long=27", "-c"],
-        ["split", "-a", "3", "-b", PART_SIZE, "-", PACKED / "part-"],
+        [tool("split"), "-a", "3", "-b", PART_SIZE, "-", (PACKED / "part-").as_posix()],
     )
     parts = sorted(PACKED.glob("part-*"))
-    (PACKED / "sums").write_text("".join(f"{digest(p)}  {p.name}\n" for p in parts))
+    (PACKED / "sums").write_text("".join(f"{digest(p)}  {p.name}\n" for p in parts), newline="\n")
     print(f"{len(parts)} files, {sum(p.stat().st_size for p in parts) / 1e9:.1f} GB")
 
 
@@ -280,7 +407,7 @@ def unpack():
         if digest(PACKED / name) != sum_:
             sys.exit(f"{name} isn't what was packed")
     unpacking = subprocess.Popen(["zstd", "-dq", "--long=27", "-c"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-    writing = subprocess.Popen([tar(), "-C", str(TREE.parent), "-xf", "-"], stdin=unpacking.stdout)
+    writing = subprocess.Popen([str(tool("tar")), "-C", TREE.parent.as_posix(), "-xf", "-"], stdin=unpacking.stdout)
     unpacking.stdout.close()
     for name in sorted(listed):
         with open(PACKED / name, "rb") as part:
@@ -301,5 +428,8 @@ if __name__ == "__main__":
     if len(sys.argv) != 2 or sys.argv[1] not in STEPS:
         sys.exit(__doc__)
     # CEF's own scripts look for depot_tools there.
+    if WINDOWS:
+        # The Visual Studio of this machine, and not Google's own copy.
+        os.environ.update(DEPOT_TOOLS_WIN_TOOLCHAIN="0", GYP_MSVS_VERSION="2022")
     os.environ["PATH"] = f"{TREE / 'depot_tools'}{os.pathsep}{os.environ['PATH']}"
     STEPS[sys.argv[1]]()
