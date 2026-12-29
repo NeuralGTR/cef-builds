@@ -66,6 +66,10 @@ class Build(unittest.TestCase):
     def test_a_tree_comes_back_as_it_was(self):
         with tempfile.TemporaryDirectory() as folder:
             tree, packed = Path(folder, "tree"), Path(folder, "packed")
+            if build.WINDOWS:
+                # Right under the drive, as the real one: "C:/" is a folder that tar can't always go to.
+                tree = Path(tree.anchor, Path(folder).name)
+                self.addCleanup(build.remove, tree)
             (tree / "out").mkdir(parents=True)
             (tree / "out/a.o").write_bytes(os.urandom(300_000))
             (tree / "tool").write_text("#!/bin/sh\n")
