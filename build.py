@@ -9,6 +9,7 @@ CEF_SYSTEM says for which system (SYSTEMS, below).
 """
 
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -386,10 +387,22 @@ def pipe(*commands):
         sys.exit(f"Failed: {', '.join(failed)}")
 
 
+def take_links():
+    """Takes the links out of the tree and lists them. Git's tar on Windows can't unpack one before what it leads to."""
+    every = (Path(folder, name) for folder, folders, files in os.walk(TREE) for name in folders + files)
+    links = [p for p in every if p.is_symlink() or p.is_junction()]
+    # All of them are read before the first goes, as one can lead to another.
+    listed = [[p.relative_to(TREE).as_posix(), os.readlink(p), p.is_dir()] for p in links]
+    for p in links:
+        p.unlink()
+    return listed
+
+
 def pack():
     """Puts the tree into files of 1 GB, deleting what is packed: the disk has no room for both."""
     remove(PACKED)
     PACKED.mkdir(parents=True)
+    (PACKED / "links").write_text(json.dumps(take_links() if WINDOWS else []))
     pipe(
         # posix keeps fractions of a second in the files' times, which ninja compares.
         [tool("tar"), "--format=posix", "--remove-files", "-cf", "-", TREE.name],
@@ -419,6 +432,8 @@ def unpack():
     unpacking.stdin.close()
     if unpacking.wait() or writing.wait():
         sys.exit("The tree couldn't be unpacked")
+    for path, target, folder in json.loads((PACKED / "links").read_text()):
+        (TREE / path).symlink_to(target, target_is_directory=folder)
     space()
 
 
