@@ -75,7 +75,7 @@ class Build(unittest.TestCase):
             (tree / "tool").write_text("#!/bin/sh\n")
             (tree / "tool").chmod(0o755)
             # Packed before what they lead to; one leads to a folder and one nowhere.
-            links = {"a-link": "out/a.o", "b-link": "out", "c-link": "nowhere"}
+            links = {"a-link": str(Path("out/a.o")), "b-link": "out", "c-link": "nowhere"}
             for name, target in links.items():
                 (tree / name).symlink_to(target, target_is_directory=target == "out")
             os.utime(tree / "out/a.o", ns=(1, 1_700_000_000_123_456_000))
