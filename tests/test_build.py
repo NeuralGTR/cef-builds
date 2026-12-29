@@ -74,8 +74,10 @@ class Build(unittest.TestCase):
             (tree / "out/a.o").write_bytes(os.urandom(300_000))
             (tree / "tool").write_text("#!/bin/sh\n")
             (tree / "tool").chmod(0o755)
-            if not build.WINDOWS:
-                (tree / "link").symlink_to("out/a.o")
+            # Packed before what they lead to; one leads to a folder and one nowhere.
+            links = {"a-link": "out/a.o", "b-link": "out", "c-link": "nowhere"}
+            for name, target in links.items():
+                (tree / name).symlink_to(target, target_is_directory=target == "out")
             os.utime(tree / "out/a.o", ns=(1, 1_700_000_000_123_456_000))
             before = (tree / "out/a.o").read_bytes()
             with mock.patch.multiple(build, TREE=tree, PACKED=packed, PART_SIZE="100k"):
@@ -85,9 +87,11 @@ class Build(unittest.TestCase):
                 build.unpack()
                 self.assertEqual((tree / "out/a.o").read_bytes(), before)
                 self.assertEqual((tree / "out/a.o").stat().st_mtime_ns, 1_700_000_000_123_456_000)
+                self.assertEqual({n: os.readlink(tree / n) for n in links}, links)
+                self.assertEqual((tree / "a-link").read_bytes(), before)
+                self.assertEqual([f.name for f in (tree / "b-link").iterdir()], ["a.o"])
                 if not build.WINDOWS:
                     self.assertTrue(os.access(tree / "tool", os.X_OK))
-                    self.assertEqual(os.readlink(tree / "link"), "out/a.o")
                 build.pack()
                 part = min(packed.glob("part-*"))
                 part.write_bytes(b"x" + part.read_bytes()[1:])
