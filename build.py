@@ -374,7 +374,9 @@ def pipe(*commands):
     running, before = [], None
     for command in commands:
         last = command is commands[-1]
-        process = subprocess.Popen([str(c) for c in command], stdin=before, stdout=None if last else subprocess.PIPE)
+        process = subprocess.Popen(
+            [str(c) for c in command], stdin=before, stdout=None if last else subprocess.PIPE, cwd=TREE.parent
+        )
         if before:
             before.close()
         before = process.stdout
@@ -390,7 +392,7 @@ def pack():
     PACKED.mkdir(parents=True)
     pipe(
         # posix keeps fractions of a second in the files' times, which ninja compares.
-        [tool("tar"), "--format=posix", "--remove-files", "-C", TREE.parent.as_posix(), "-cf", "-", TREE.name],
+        [tool("tar"), "--format=posix", "--remove-files", "-cf", "-", TREE.name],
         ["zstd", "-q", "-T0", "-10", "--long=27", "-c"],
         [tool("split"), "-a", "3", "-b", PART_SIZE, "-", (PACKED / "part-").as_posix()],
     )
@@ -407,7 +409,8 @@ def unpack():
         if digest(PACKED / name) != sum_:
             sys.exit(f"{name} isn't what was packed")
     unpacking = subprocess.Popen(["zstd", "-dq", "--long=27", "-c"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-    writing = subprocess.Popen([str(tool("tar")), "-C", TREE.parent.as_posix(), "-xf", "-"], stdin=unpacking.stdout)
+    # Started there, as Git's tar can't be sent to "C:/" with -C when it unpacks.
+    writing = subprocess.Popen([str(tool("tar")), "-xf", "-"], stdin=unpacking.stdout, cwd=TREE.parent)
     unpacking.stdout.close()
     for name in sorted(listed):
         with open(PACKED / name, "rb") as part:
