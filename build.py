@@ -8,6 +8,7 @@ on after `unpack`. README.md says how the jobs hang together. Only the standard 
 CEF_SYSTEM says for which system (SYSTEMS, below).
 """
 
+import contextlib
 import hashlib
 import json
 import os
@@ -17,6 +18,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -370,21 +372,40 @@ def tool(name):
     return shutil.which(f"g{name}") or name
 
 
+def only_kept(said):
+    """Whether tar complained of nothing but files that it packed and couldn't delete."""
+    lines = [line for line in said.splitlines() if line.strip()]
+    kept = [line for line in lines if re.search(r": Cannot (unlink|rmdir): ", line)]
+    end = [line for line in lines if line.endswith(": Exiting with failure status due to previous errors")]
+    return bool(kept) and len(kept) + len(end) == len(lines)
+
+
 def pipe(*commands):
-    """Runs commands one into the other, and stops with an error if any of them fails."""
-    running, before = [], None
-    for command in commands:
-        last = command is commands[-1]
-        process = subprocess.Popen(
-            [str(c) for c in command], stdin=before, stdout=None if last else subprocess.PIPE, cwd=TREE.parent
-        )
-        if before:
-            before.close()
-        before = process.stdout
-        running.append((command, process))
-    failed = [str(command[0]) for command, process in running if process.wait() != 0]
-    if failed:
-        sys.exit(f"Failed: {', '.join(failed)}")
+    """Runs commands one into the other, and stops with an error if any of them fails. What the first says is read, as tar's error
+    for a file that it only couldn't delete is none: the file is packed."""
+    with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as said:
+        running, before = [], None
+        for command in commands:
+            last = command is commands[-1]
+            process = subprocess.Popen(
+                [str(c) for c in command],
+                stdin=before,
+                stdout=None if last else subprocess.PIPE,
+                stderr=None if running else said,
+                cwd=TREE.parent,
+            )
+            if before:
+                before.close()
+            before = process.stdout
+            running.append((command, process))
+        failed = [str(command[0]) for command, process in running if process.wait() != 0]
+        said.seek(0)
+        words = said.read()
+        print(words, end="", flush=True)
+        if failed == [str(commands[0][0])] and only_kept(words):
+            return
+        if failed:
+            sys.exit(f"Failed: {', '.join(failed)}")
 
 
 def take_links():
@@ -398,8 +419,26 @@ def take_links():
     return listed
 
 
+def end_compilers(patience=60):
+    """On Windows a compiler can outlive ninja when its time is up, and holds the file it was writing, which nobody needs."""
+    if WINDOWS:
+        for name in ("clang-cl.exe", "lld-link.exe", "rustc.exe"):
+            subprocess.run(["taskkill", "/F", "/T", "/IM", name], check=False, capture_output=True)
+    until = time.monotonic() + patience
+    while True:
+        for path in OUT.rglob("*.obj.tmp"):
+            with contextlib.suppress(OSError):
+                path.unlink()
+        left = [str(p) for p in OUT.rglob("*.obj.tmp")]
+        if not left or time.monotonic() > until:
+            return left
+        time.sleep(2)
+
+
 def pack():
     """Puts the tree into files of 1 GB, deleting what is packed: the disk has no room for both."""
+    if left := end_compilers():
+        print(f"Still held by a program: {', '.join(left)}", flush=True)
     remove(PACKED)
     PACKED.mkdir(parents=True)
     (PACKED / "links").write_text(json.dumps(take_links() if WINDOWS else []))
@@ -415,11 +454,17 @@ def pack():
 
 
 def unpack():
-    listed = dict(reversed(line.split()) for line in (PACKED / "sums").read_text().splitlines())
-    if not listed or set(listed) != {p.name for p in PACKED.glob("part-*")}:
+    there = {p.name for p in PACKED.glob("part-*")}
+    if (PACKED / "sums").exists():
+        listed = dict(reversed(line.split()) for line in (PACKED / "sums").read_text().splitlines())
+    else:
+        # The part ended before it wrote them. zstd has a sum of its own, and it and tar end with an error when something is missing.
+        print("Without the parts' sums", flush=True)
+        listed = dict.fromkeys(there)
+    if not listed or set(listed) != there:
         sys.exit("Files of the packed tree are missing")
     for name, sum_ in listed.items():
-        if digest(PACKED / name) != sum_:
+        if sum_ and digest(PACKED / name) != sum_:
             sys.exit(f"{name} isn't what was packed")
     unpacking = subprocess.Popen(["zstd", "-dq", "--long=27", "-c"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     # Started there, as Git's tar can't be sent to "C:/" with -C when it unpacks.

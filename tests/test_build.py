@@ -98,6 +98,52 @@ class Build(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     build.unpack()
 
+    def test_a_file_that_cannot_be_deleted_costs_nothing(self):
+        with tempfile.TemporaryDirectory() as folder:
+            tree, packed = Path(folder, "tree"), Path(folder, "packed")
+            if build.WINDOWS:
+                tree = Path(tree.anchor, Path(folder).name)
+                self.addCleanup(build.remove, tree)
+            held = tree / "out/held"
+            held.mkdir(parents=True)
+            (held / "a.o").write_bytes(b"whole")
+            (tree / "out/half.obj.tmp").write_bytes(b"half")
+            with mock.patch.multiple(build, TREE=tree, OUT=tree / "out", PACKED=packed, PART_SIZE="100k"):
+                # On Windows a program that has it open keeps it, elsewhere a folder that nobody may write in.
+                with open(held / "a.o", "rb"):
+                    held.chmod(0o555)
+                    build.pack()
+                self.assertTrue((held / "a.o").exists(), "it was held")
+                held.chmod(0o755)
+                build.remove(tree)
+                # As a part that ended before it wrote the sums.
+                (packed / "sums").unlink()
+                whole = {p.name: p.read_bytes() for p in packed.iterdir()}
+                build.unpack()
+                self.assertEqual((held / "a.o").read_bytes(), b"whole")
+                self.assertFalse((tree / "out/half.obj.tmp").exists())
+                held.chmod(0o755)
+                # What is damaged or not all there is found without them too.
+                last = max(n for n in whole if n.startswith("part-"))
+                for bad in (whole[last][:-1], whole[last][:-9] + b"x" + whole[last][-8:]):
+                    for name, content in {**whole, last: bad}.items():
+                        (packed / name).write_bytes(content)
+                    with self.assertRaises(SystemExit):
+                        build.unpack()
+
+    def test_only_a_file_that_was_kept_is_no_error(self):
+        kept = "tar: a/b.tmp: Cannot unlink: Permission denied\n"
+        end = "tar: Exiting with failure status due to previous errors\n"
+        self.assertTrue(build.only_kept(kept + end))
+        self.assertTrue(build.only_kept(kept + "tar: a: Cannot rmdir: Directory not empty\n" + end))
+        for more in (
+            "tar: a/c: Cannot open: Permission denied\n",
+            "tar: a/c: File shrank by 9 bytes; padding with zeros\n",
+        ):
+            self.assertFalse(build.only_kept(kept + more + end))
+        self.assertFalse(build.only_kept(end))
+        self.assertFalse(build.only_kept(""))
+
 
 if __name__ == "__main__":
     unittest.main()
