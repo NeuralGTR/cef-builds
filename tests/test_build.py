@@ -63,6 +63,24 @@ class Build(unittest.TestCase):
         self.assertEqual(build.compile_until([*python, "raise SystemExit(1)"], 30), "failed")
         self.assertEqual(build.compile_until([*python, "import time; time.sleep(60)"], 0.5), "running")
 
+    def test_a_step_that_was_stopped_leaves_no_record_to_the_next_part(self):
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder)
+            (out / "gen/page").mkdir(parents=True)
+            record = out / "gen/page/tsconfig_build_ts.tsbuildinfo"
+            for file in (record, out / "gen/page/tsconfig_build_ts.json"):
+                file.write_text("{}")
+            # In ninja's place: it ends well only when the record is gone and the settings are still there.
+            ninja = [sys.executable, "-c", "import pathlib, sys; there = [p.name for p in pathlib.Path(sys.argv[2]).rglob('ts*')];"
+                     "sys.exit(there != ['tsconfig_build_ts.json'])"]  # fmt: skip
+            with (
+                mock.patch.multiple(build, TREE=out, OUT=out, NINJA=sys.executable, TARGETS=[], libraries=lambda: None),
+                mock.patch.object(build, "compile_until", lambda command, left: build.subprocess.run([*ninja, *command[1:]]).returncode),
+                mock.patch.object(build, "give") as given,
+            ):
+                build.compile_tree()
+            given.assert_called_once_with("state", 0)
+
     def test_a_tree_comes_back_as_it_was(self):
         with tempfile.TemporaryDirectory() as folder:
             tree, packed = Path(folder, "tree"), Path(folder, "packed")

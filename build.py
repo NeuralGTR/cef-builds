@@ -318,9 +318,18 @@ def compile_until(command, seconds, patience=600):
     return "running"
 
 
+def forget_typescript():
+    """TypeScript's own record of what it wrote. Chromium deletes it after each step, but not when the step is stopped in between.
+    Ninja deletes the files of that step, and with the record there TypeScript would take them as written and end without them."""
+    for path in OUT.rglob("*.tsbuildinfo"):
+        print(f"Left by a step that was stopped: {path.relative_to(OUT).as_posix()}", flush=True)
+        path.unlink()
+
+
 def compile_tree():
     started = int(os.environ.get("JOB_STARTED") or time.time())
     libraries()
+    forget_typescript()
     left = started + STOP_AFTER_MINUTES * 60 - time.time()
     print(f"Compiling for at most {left / 60:.0f} minutes", flush=True)
     os.environ["NINJA_STATUS"] = "[%p %f/%t %e] "
