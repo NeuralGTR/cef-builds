@@ -70,16 +70,18 @@ class Build(unittest.TestCase):
             record = out / "gen/page/tsconfig_build_ts.tsbuildinfo"
             for file in (record, out / "gen/page/tsconfig_build_ts.json"):
                 file.write_text("{}")
-            # In ninja's place: it ends well only when the record is gone and the settings are still there.
-            ninja = [sys.executable, "-c", "import pathlib, sys; there = [p.name for p in pathlib.Path(sys.argv[2]).rglob('ts*')];"
-                     "sys.exit(there != ['tsconfig_build_ts.json'])"]  # fmt: skip
+            seen = []
+
+            def ninja(command, left):
+                seen.extend(p.name for p in out.rglob("*.*"))
+                return "finished"
+
             with (
-                mock.patch.multiple(build, TREE=out, OUT=out, NINJA=sys.executable, TARGETS=[], libraries=lambda: None),
-                mock.patch.object(build, "compile_until", lambda command, left: build.subprocess.run([*ninja, *command[1:]]).returncode),
-                mock.patch.object(build, "give") as given,
+                mock.patch.multiple(build, TREE=out, OUT=out, libraries=mock.DEFAULT, compile_until=ninja),
+                mock.patch.dict(os.environ),
             ):
                 build.compile_tree()
-            given.assert_called_once_with("state", 0)
+            self.assertEqual(seen, ["tsconfig_build_ts.json"])
 
     def test_a_tree_comes_back_as_it_was(self):
         with tempfile.TemporaryDirectory() as folder:
