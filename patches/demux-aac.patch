@@ -1,0 +1,49 @@
+diff --git a/media/ffmpeg/ffmpeg_common.cc b/media/ffmpeg/ffmpeg_common.cc
+index e178a07..3b6f639 100644
+--- a/media/ffmpeg/ffmpeg_common.cc
++++ b/media/ffmpeg/ffmpeg_common.cc
+@@ -401,6 +401,7 @@ bool AVCodecContextToAudioDecoderConfig(const AVCodecContext* codec_context,
+ 
+   ChannelLayout channel_layout =
+       ChannelLayoutToChromeChannelLayout(codec_context->ch_layout);
++  int channels = codec_context->ch_layout.nb_channels;
+ 
+   // If there is a mismatch of `channel_layout` and `nb_channels`, we trust the
+   // count. We skip this check for DISCRETE layouts since it does not have a
+@@ -431,6 +432,26 @@ bool AVCodecContextToAudioDecoderConfig(const AVCodecContext* codec_context,
+       break;
+ #endif
+ 
++#if BUILDFLAG(USE_PROPRIETARY_CODECS)
++    case AudioCodec::kAAC:
++      // Without its AAC decoder FFmpeg only demuxes it. The system decodes to
++      // this format, and to stereo where a mono stream has Parametric Stereo.
++      if (sample_format == kUnknownSampleFormat) {
++        sample_format = kSampleFormatPlanarF32;
++        NullMediaLog media_log;
++        mp4::AAC aac;
++        if (channels == 1 && codec_context->extradata_size > 0 &&
++            aac.Parse(AVCodecContextExtraDataToSpan(codec_context),
++                      &media_log)) {
++          const ChannelLayoutConfig layout =
++              aac.GetChannelLayout(/*sbr_in_mimetype=*/false);
++          channel_layout = layout.channel_layout();
++          channels = layout.channels();
++        }
++      }
++      break;
++#endif
++
+     default:
+       break;
+   }
+@@ -469,8 +490,7 @@ bool AVCodecContextToAudioDecoderConfig(const AVCodecContext* codec_context,
+     codec_delay = 0;
+   }
+ 
+-  config->Initialize(codec, sample_format,
+-                     {channel_layout, codec_context->ch_layout.nb_channels},
++  config->Initialize(codec, sample_format, {channel_layout, channels},
+                      codec_context->sample_rate, extra_data, encryption_scheme,
+                      seek_preroll, codec_delay);
+ 

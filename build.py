@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Builds the Chromium Embedded Framework with H.264 and AAC, in steps that fit into GitHub's jobs.
+"""Builds the Chromium Embedded Framework so that it plays H.264 and AAC, in steps that fit into GitHub's jobs.
 
     build.py prepare | fetch | compile | check | package | pack | unpack
 
@@ -11,6 +11,7 @@ CEF_SYSTEM says for which system (SYSTEMS, below).
 import contextlib
 import hashlib
 import json
+import mmap
 import os
 import re
 import shutil
@@ -77,17 +78,30 @@ WINDOWS_SDK_SETUP = (
 )
 WINDOWS_SDK_PARTS = ["DesktopCPPx86", "DesktopCPPx64", "DesktopCPParm64", "WindowsDesktopDebuggers"]
 
+# Where the system decodes H.264 and AAC, no decoder for them is built in. Chromium decodes H.264 with the system's by itself, and
+# these patches have it do so for AAC.
+PATCHES = {"darwin": ["demux-aac.patch", "mac-aac.patch"]}.get(SYSTEM.host, [])
+SYSTEM_DECODES = bool(PATCHES)
+
 ARGS = {
     "is_official_build": "true",
+    # The formats themselves, whoever decodes them.
     "proprietary_codecs": "true",
-    "ffmpeg_branding": "Chrome",
+    # FFmpeg reads MP4 files either way. OpenH264 is what Chromium makes H.264 with, and calls between browsers read it with FFmpeg.
+    **(
+        {"ffmpeg_branding": "Chromium", "enable_ffmpeg_video_decoders": "false", "media_use_openh264": "false"}
+        if SYSTEM_DECODES
+        else {"ffmpeg_branding": "Chrome"}
+    ),
     "symbol_level": "0",
     "treat_warnings_as_errors": "false",
     # Built against Debian's old libraries, so that it runs on older systems too, and for another processor at all.
     **({"use_sysroot": "true"} if SYSTEM.host == "linux" else {}),
 }
-# FFmpeg compiles these only with the settings above, so they show that the formats are in.
+# FFmpeg compiles these only when it is to decode the formats, so they show whether it does.
 DECODERS = ["libavcodec/h264dec.c", "libavcodec/aac/aacdec_float.c"]
+# What only those and OpenH264 say, in a finished library: names of their options, and what it logs.
+DECODERS_SAY = [b"enable_er", b"nal_length_size", b"dual_mono_mode", b"[OpenH264]"]
 # Test pages, a good part of the tree, which CEF doesn't build.
 UNUSED = ["third_party/blink/web_tests", "chrome/test/data", "content/test/data"]
 
@@ -268,13 +282,29 @@ def fetch():
     }
     libraries()
     run(python(), "tools/gclient_hook.py", cwd=SOURCE / "cef", env=settings)
+    patch()
     print((OUT / "args.gn").read_text())
     planned = "\n".join(p.read_text() for p in (OUT / "obj/third_party/ffmpeg").rglob("*.ninja"))
+    if "libavformat/mov.c" not in planned:
+        sys.exit("The build files leave out what reads MP4 files, or they are elsewhere now")
     for source in DECODERS:
-        if source not in planned:
-            sys.exit(f"The build files leave out {source}: H.264 or AAC would be missing")
+        if (source in planned) == SYSTEM_DECODES:
+            sys.exit(f"{source} is {'in' if SYSTEM_DECODES else 'not in'} the build files")
     drop_unused()
     space()
+
+
+def patch():
+    """Our own changes to Chromium. Git says no when one doesn't fit any more."""
+    for name in PATCHES:
+        run("git", "apply", "--check", HERE / "patches" / name, cwd=SOURCE)
+        run("git", "apply", HERE / "patches" / name, cwd=SOURCE)
+
+
+def patched():
+    """The files our changes are in, as ninja wants to hear it for "what is made of this one"."""
+    text = "".join((HERE / "patches" / name).read_text() for name in PATCHES)
+    return [f"../../{path}^" for path in re.findall(r"^\+\+\+ b/(.+\.cc)$", text, re.MULTILINE)]
 
 
 def buildable():
@@ -334,19 +364,50 @@ def compile_tree():
     print(f"Compiling for at most {left / 60:.0f} minutes", flush=True)
     os.environ["NINJA_STATUS"] = "[%p %f/%t %e] "
     os.environ["DEPOT_TOOLS_UPDATE"] = "0"
-    state = compile_until([NINJA, "-C", OUT, *TARGETS], left)
+    until = time.monotonic() + left
+    # Our own changes first: a mistake in them shows within the hour, and not after most of a day.
+    state = compile_until([NINJA, "-C", OUT, *patched()], left) if PATCHES else "finished"
+    if state == "finished":
+        state = compile_until([NINJA, "-C", OUT, *TARGETS], until - time.monotonic())
     space()
     give("state", state)
     if state == "failed":
         sys.exit("ninja failed; the tree is kept so that a later run can go on from it")
 
 
+def library():
+    """The finished library, which has all of Chromium in it."""
+    return (
+        OUT
+        / {
+            "darwin": "Chromium Embedded Framework.framework/Chromium Embedded Framework",
+            "win32": "libcef.dll",
+            "linux": "libcef.so",
+        }[SYSTEM.host]
+    )
+
+
+def said_in(path, words):
+    """Which of these words are in a file."""
+    with open(path, "rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as content:
+        return [word for word in words if content.find(word) >= 0]
+
+
 def check():
+    """Whether the decoders are where they belong: in the library, or not in it."""
     built = {p.name for p in (OUT / "obj/third_party/ffmpeg").rglob("*.obj" if WINDOWS else "*.o")}
+    ending = "obj" if WINDOWS else "o"
+    if f"mov.{ending}" not in built:
+        sys.exit("What reads MP4 files wasn't compiled")
     for source in DECODERS:
-        if f"{Path(source).stem}.{'obj' if WINDOWS else 'o'}" not in built:
-            sys.exit(f"{source} wasn't compiled")
-        print(f"In the build: {source}")
+        there = f"{Path(source).stem}.{ending}" in built
+        print(f"{'In' if there else 'Not in'} the build: {source}")
+        if there == SYSTEM_DECODES:
+            sys.exit("That is wrong")
+    said = said_in(library(), DECODERS_SAY)
+    print(f"In the library: {said}")
+    if said != ([] if SYSTEM_DECODES else DECODERS_SAY):
+        sys.exit("That is wrong")
 
 
 def digest(path):

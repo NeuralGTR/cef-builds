@@ -1,0 +1,182 @@
+diff --git a/media/filters/mac/audio_toolbox_audio_decoder.cc b/media/filters/mac/audio_toolbox_audio_decoder.cc
+index 03c8cf1..ea70b4c 100644
+--- a/media/filters/mac/audio_toolbox_audio_decoder.cc
++++ b/media/filters/mac/audio_toolbox_audio_decoder.cc
+@@ -5,6 +5,7 @@
+ #include "media/filters/mac/audio_toolbox_audio_decoder.h"
+ 
+ #include <algorithm>
++#include <array>
+ #include <optional>
+ 
+ #include "base/apple/osstatus_logging.h"
+@@ -25,6 +26,7 @@
+ #include "media/base/status.h"
+ #include "media/base/timestamp_constants.h"
+ #include "media/formats/mp4/es_descriptor.h"
++#include "media/formats/mpeg/adts_constants.h"
+ #include "media/media_buildflags.h"
+ 
+ namespace media {
+@@ -40,13 +42,30 @@ bool CanUseAudioToolbox(const AudioDecoderConfig& config) {
+     return true;
+   }
+ #endif
+-  // We use AudioToolbox for decoding xHE-AAC content and that's available on
+-  // macOS 10.15 or higher.
+-  return config.profile() == AudioCodecProfile::kXHE_AAC;
++  // Every kind of AAC: xHE-AAC is available on macOS 10.15 or higher, and the
++  // others always are. FFmpeg is built without its AAC decoder.
++  return config.codec() == AudioCodec::kAAC;
++}
++
++// The size of the ADTS header in front of an AAC frame, or 0 without one. The
++// stream parsers put it there and FFmpegDemuxer doesn't; AudioToolbox wants the
++// frame alone, as the magic cookie says the same.
++size_t GetAdtsHeaderSize(base::span<const uint8_t> data) {
++  if (data.size() < kADTSHeaderMinSize || data[0] != 0xff ||
++      (data[1] & 0xf6) != 0xf0) {
++    return 0;
++  }
++  const size_t frame_size =
++      ((data[3] & 0x03) << 11) | (data[4] << 3) | (data[5] >> 5);
++  // A header with a checksum is two bytes longer.
++  const size_t header_size = kADTSHeaderMinSize + ((data[1] & 0x01) ? 0 : 2);
++  return frame_size == data.size() && frame_size > header_size ? header_size
++                                                               : 0;
+ }
+ 
+ struct InputData {
+   raw_ptr<DecoderBuffer> buffer = nullptr;
++  size_t header_size = 0;
+   AudioStreamPacketDescription packet = {};
+ };
+ 
+@@ -67,11 +86,12 @@ OSStatus ProvideInputCallback(AudioConverterRef decoder,
+ 
+   *num_packets = buffer_list->mNumberBuffers = 1;
+   buffer_list->mBuffers[0].mNumberChannels = 0;
+-  buffer_list->mBuffers[0].mDataByteSize = input_data->buffer->size();
++  const auto data =
++      base::span(*input_data->buffer).subspan(input_data->header_size);
++  buffer_list->mBuffers[0].mDataByteSize = data.size();
+ 
+   // No const version of this API unfortunately, so we need const_cast().
+-  buffer_list->mBuffers[0].mData =
+-      const_cast<uint8_t*>(base::span(*input_data->buffer).data());
++  buffer_list->mBuffers[0].mData = const_cast<uint8_t*>(data.data());
+ 
+   if (packets)
+     *packets = &input_data->packet;
+@@ -116,7 +136,7 @@ void AudioToolboxAudioDecoder::Initialize(const AudioDecoderConfig& config,
+                                           const WaitingCB& waiting_cb) {
+   if (!CanUseAudioToolbox(config)) {
+     DLOG(WARNING)
+-        << "Only xHE-AAC/AC3/E-AC3 decoding is supported by this decoder.";
++        << "Only AAC/AC3/E-AC3 decoding is supported by this decoder.";
+     std::move(init_cb).Run(DecoderStatus::Codes::kUnsupportedCodec);
+     return;
+   }
+@@ -171,7 +191,10 @@ void AudioToolboxAudioDecoder::Decode(scoped_refptr<DecoderBuffer> buffer,
+       return;
+     }
+     last_input_timestamp_ = buffer->timestamp();
+-    input_data.packet.mDataByteSize = buffer->size();
++    if (strip_adts_header_) {
++      input_data.header_size = GetAdtsHeaderSize(base::span(*buffer));
++    }
++    input_data.packet.mDataByteSize = buffer->size() - input_data.header_size;
+   }
+ 
+   // Must be filled in each time in case AudioConverterFillComplexBuffer()
+@@ -261,21 +284,50 @@ void AudioToolboxAudioDecoder::Reset(base::OnceClosure reset_cb) {
+ }
+ 
+ bool AudioToolboxAudioDecoder::NeedsBitstreamConversion() const {
+-  // AAC shouldn't have an ADTS header for xHE-AAC since the AOT for xHE-AAC
+-  // doesn't fit within the ADTS header limitations.
++  // xHE-AAC can't have an ADTS header, since its AOT doesn't fit into one, and
++  // for other AAC Decode() takes it off.
+   return false;
+ }
+ 
+ bool AudioToolboxAudioDecoder::CreateDecoder(const AudioDecoderConfig& config) {
+   AudioStreamBasicDescription input_format = {};
+   std::vector<uint8_t> magic_cookie;
++  const bool is_xhe_aac = config.profile() == AudioCodecProfile::kXHE_AAC;
++  strip_adts_header_ = config.codec() == AudioCodec::kAAC && !is_xhe_aac;
+ 
+   switch (config.codec()) {
+     case AudioCodec::kAAC: {
++      if (config.extra_data().empty()) {
++        MEDIA_LOG(ERROR, media_log_) << "AAC without its configuration.";
++        return false;
++      }
++      magic_cookie = mp4::ESDescriptor::CreateEsds(config.extra_data());
++
++      if (!is_xhe_aac) {
++        // HE-AAC can be decoded as AAC-LC at half its sample rate too, which is
++        // what kAudioFormatProperty_FormatInfo gives. This list has the best
++        // format first.
++        AudioFormatInfo format_info = {};
++        format_info.mASBD.mFormatID = kAudioFormatMPEG4AAC;
++        format_info.mMagicCookie = magic_cookie.data();
++        format_info.mMagicCookieSize = magic_cookie.size();
++        std::array<AudioFormatListItem, 8> formats = {};
++        UInt32 formats_size = sizeof(formats);
++        auto list_status = AudioFormatGetProperty(
++            kAudioFormatProperty_FormatList, sizeof(format_info), &format_info,
++            &formats_size, formats.data());
++        input_format = formats[0].mASBD;
++        if (list_status != noErr || !input_format.mSampleRate ||
++            !input_format.mChannelsPerFrame || !input_format.mFramesPerPacket) {
++          OSSTATUS_MEDIA_LOG(ERROR, list_status, media_log_)
++              << "AudioFormatGetProperty() failed";
++          return false;
++        }
++        break;
++      }
++
+       // Input is xHE-AAC / USAC.
+-      CHECK_EQ(config.profile(), AudioCodecProfile::kXHE_AAC);
+       input_format.mFormatID = kAudioFormatMPEGD_USAC;
+-      magic_cookie = mp4::ESDescriptor::CreateEsds(config.extra_data());
+ 
+       // Have macOS fill in the rest of the input_format for us.
+       UInt32 format_size = sizeof(input_format);
+@@ -424,7 +476,9 @@ bool AudioToolboxAudioDecoder::CreateDecoder(const AudioDecoderConfig& config) {
+           << "AudioConverterSetProperty() failed";
+       return false;
+     }
++  }
+ 
++  if (is_xhe_aac) {
+     // macOS doesn't provide a default target loudness. Use the value
+     // recommended by Fraunhofer. AC3/E-AC3 doesn't support set this,
+     // so limit this to xHE-AAC only.
+diff --git a/media/filters/mac/audio_toolbox_audio_decoder.h b/media/filters/mac/audio_toolbox_audio_decoder.h
+index b50c0ca..75b6e72 100644
+--- a/media/filters/mac/audio_toolbox_audio_decoder.h
++++ b/media/filters/mac/audio_toolbox_audio_decoder.h
+@@ -78,6 +78,9 @@ class MEDIA_EXPORT AudioToolboxAudioDecoder : public AudioDecoder {
+   // Keeps track of the last input timestamp to use for output generated during
+   // flush (EOS).
+   base::TimeDelta last_input_timestamp_ = kNoTimestamp;
++
++  // Whether frames may have an ADTS header, which AudioToolbox doesn't want.
++  bool strip_adts_header_ = false;
+ };
+ 
+ }  // namespace media
+diff --git a/media/mojo/services/gpu_mojo_media_client_mac.cc b/media/mojo/services/gpu_mojo_media_client_mac.cc
+index 1d1ec8a..9421537 100644
+--- a/media/mojo/services/gpu_mojo_media_client_mac.cc
++++ b/media/mojo/services/gpu_mojo_media_client_mac.cc
+@@ -32,6 +32,7 @@ class GpuMojoMediaClientMac final : public GpuMojoMediaClient {
+   std::optional<SupportedAudioDecoderConfigs>
+   GetPlatformSupportedAudioDecoderConfigs() final {
+     SupportedAudioDecoderConfigs audio_configs;
++    audio_configs.emplace_back(AudioCodec::kAAC, AudioCodecProfile::kUnknown);
+     audio_configs.emplace_back(AudioCodec::kAAC, AudioCodecProfile::kXHE_AAC);
+ #if BUILDFLAG(ENABLE_PLATFORM_AC3_EAC3_AUDIO)
+     audio_configs.emplace_back(AudioCodec::kAC3, AudioCodecProfile::kUnknown);

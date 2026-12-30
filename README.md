@@ -29,9 +29,12 @@ This project isn't affiliated with CEF, Chromium or Google.
 A job on GitHub's machines may run for six hours, and Chromium takes longer. So **Build** (`build.yml`) is a chain of parts
 (`part.yml`) for one system, all driven by `build.py`. All systems can be built at the same time:
 
-1. The first part fetches the sources with CEF's `automate-git.py` and writes the build files. It stops there if they leave a decoder out.
+1. The first part fetches the sources with CEF's `automate-git.py` and writes the build files. It stops there if a decoder is in them that shouldn't be, or the other way round.
 2. Each part compiles until 295 minutes after its start (270 on Windows), packs the whole tree and hands it to the next one.
 3. The part that finishes checks the decoders again and makes the archive, with its SHA-256 and settings, as the artifact `cef-<system>`.
+
+On a Mac the system decodes H.264 and AAC, and no decoder for them is built in. Chromium has the system decode H.264 by itself. For AAC there are two
+changes of ours in `patches/`, which the first part makes to Chromium's sources and compiles before all else.
 
 A part that fails keeps its tree for five days. After a repair, start **Build** for the same system with that run's number and the part's
 number, and it goes on from there. For a machine that was lost, "Re-run failed jobs" is enough.

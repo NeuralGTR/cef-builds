@@ -1,0 +1,26 @@
+name: Look
+
+# What the system's own video decoder says on GitHub's Macs. Only on this branch.
+on:
+  push: { branches: [try-system-decoders] }
+
+permissions:
+  contents: read
+
+jobs:
+  look:
+    strategy:
+      fail-fast: false
+      matrix: { os: [macos-latest, macos-26-intel, xcode-27] }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - run: |
+          cat > look.swift <<'S'
+          import VideoToolbox
+          import Metal
+          print("H.264 by hardware:", VTIsHardwareDecodeSupported(kCMVideoCodecType_H264), "HEVC:", VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC))
+          print("graphics:", MTLCreateSystemDefaultDevice()?.name ?? "none")
+          S
+          sw_vers -productVersion
+          swiftc look.swift -o look && ./look

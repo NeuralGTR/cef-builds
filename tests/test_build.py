@@ -47,6 +47,28 @@ class Build(unittest.TestCase):
             0,
         )
 
+    def test_where_the_system_decodes_no_decoder_is_built_in(self):
+        """A build has either FFmpeg's decoders or the changes that make them needless, never both and never neither."""
+        look = "import build; print(build.ARGS['ffmpeg_branding'], build.ARGS['proprietary_codecs'], len(build.PATCHES), *build.patched())"
+        root = Path(build.__file__).parent
+        for system in build.SYSTEMS:
+            env = {**os.environ, "CEF_SYSTEM": system}
+            said = subprocess.run(
+                [sys.executable, "-c", look], cwd=root, env=env, check=True, capture_output=True, text=True
+            ).stdout.split()
+            mac = system.startswith("macos")
+            self.assertEqual(said[:2], ["Chromium" if mac else "Chrome", "true"], system)
+            self.assertEqual(int(said[2]) > 0, mac, system)
+            self.assertEqual("../../media/filters/mac/audio_toolbox_audio_decoder.cc^" in said, mac, system)
+
+    def test_a_decoder_in_a_library_is_found(self):
+        with tempfile.TemporaryDirectory() as folder:
+            its = Path(folder, "library")
+            its.write_bytes(b"\0" * 5000 + b"enable_er\0" + b"\1" * 5000 + b"[OpenH264] this")
+            self.assertEqual(build.said_in(its, build.DECODERS_SAY), [b"enable_er", b"[OpenH264]"])
+            its.write_bytes(b"nothing")
+            self.assertEqual(build.said_in(its, build.DECODERS_SAY), [])
+
     def test_files_that_are_read_only_go_too(self):
         with tempfile.TemporaryDirectory() as folder:
             its = Path(folder, "a")
@@ -73,7 +95,7 @@ class Build(unittest.TestCase):
             seen = []
 
             def ninja(command, left):
-                seen.extend(p.name for p in out.rglob("*.*"))
+                seen.append([p.name for p in out.rglob("*.*")])
                 return "finished"
 
             with (
@@ -81,7 +103,8 @@ class Build(unittest.TestCase):
                 mock.patch.dict(os.environ),
             ):
                 build.compile_tree()
-            self.assertEqual(seen, ["tsconfig_build_ts.json"])
+            # Our own changes are compiled on their own first, where there are any.
+            self.assertEqual(seen, [["tsconfig_build_ts.json"]] * (2 if build.PATCHES else 1))
 
     def test_a_tree_comes_back_as_it_was(self):
         with tempfile.TemporaryDirectory() as folder:
