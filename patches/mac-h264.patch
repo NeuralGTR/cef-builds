@@ -1,0 +1,51 @@
+diff --git a/media/gpu/mac/video_toolbox_h264_accelerator.cc b/media/gpu/mac/video_toolbox_h264_accelerator.cc
+index 9263ebf..b12b240 100644
+--- a/media/gpu/mac/video_toolbox_h264_accelerator.cc
++++ b/media/gpu/mac/video_toolbox_h264_accelerator.cc
+@@ -172,13 +172,9 @@ VideoToolboxH264Accelerator::Status VideoToolboxH264Accelerator::SubmitDecode(
+   first_decode_ = false;
+ 
+   VideoToolboxDecompressionSessionMetadata session_metadata = {
+-#if defined(ARCH_CPU_X86_FAMILY)
+-      // Allow software decoding on Intel hardware where the cutoff is around
+-      // 480p and breaks tests.
++      // FFmpeg is built without its H.264 decoder, so nothing else decodes what
++      // the hardware can't.
+       /*allow_software_decoding=*/true,
+-#else
+-      /*allow_software_decoding=*/false,
+-#endif  // defined(ARCH_CPU_X86_FAMILY)
+       /*bit_depth=*/8,
+       /*chroma_sampling=*/VideoChromaSampling::k420,
+       /*has_alpha=*/false,
+diff --git a/media/gpu/mac/video_toolbox_video_decoder.cc b/media/gpu/mac/video_toolbox_video_decoder.cc
+index e09a968..8424a97 100644
+--- a/media/gpu/mac/video_toolbox_video_decoder.cc
++++ b/media/gpu/mac/video_toolbox_video_decoder.cc
+@@ -41,10 +41,6 @@ namespace media {
+ 
+ namespace {
+ 
+-bool SupportsH264() {
+-  return VTIsHardwareDecodeSupported(kCMVideoCodecType_H264);
+-}
+-
+ bool InitializeVP9() {
+ #if BUILDFLAG(IS_MAC)
+   VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_VP9);
+@@ -479,11 +475,13 @@ VideoToolboxVideoDecoder::GetSupportedVideoDecoderConfigs(
+   // TODO(crbug.com/40227557): Test support for other H.264 profiles.
+   // TODO(crbug.com/40227557): Exclude resolutions that are not accelerated.
+   // TODO(crbug.com/40227557): Check if higher resolutions are supported.
+-  if (!gpu_workarounds.disable_accelerated_h264_decode && SupportsH264()) {
++  // The OS decodes H.264 in software where the hardware can't, as on a virtual
++  // Mac. FFmpeg is built without its decoder, so nothing else would.
++  if (!gpu_workarounds.disable_accelerated_h264_decode) {
+     supported.emplace_back(
+         /*profile_min=*/H264PROFILE_BASELINE,
+         /*profile_max=*/H264PROFILE_HIGH,
+-        /*coded_size_min=*/kMinSize,
++        /*coded_size_min=*/gfx::Size(16, 16),
+         /*coded_size_max=*/kLegacyMaxSize,
+         /*allow_encrypted=*/false,
+         /*require_encrypted=*/false);

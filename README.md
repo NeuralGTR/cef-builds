@@ -33,8 +33,8 @@ A job on GitHub's machines may run for six hours, and Chromium takes longer. So 
 2. Each part compiles until 295 minutes after its start (270 on Windows), packs the whole tree and hands it to the next one.
 3. The part that finishes checks the decoders again and makes the archive, with its SHA-256 and settings, as the artifact `cef-<system>`.
 
-On a Mac the system decodes H.264 and AAC, and no decoder for them is built in. Chromium has the system decode H.264 by itself. For AAC there are two
-changes of ours in `patches/`, which the first part makes to Chromium's sources and compiles before all else.
+On a Mac the system decodes H.264 and AAC, and no decoder for them is built in. Chromium by itself has the system decode H.264 only
+where its hardware can, and AAC never. Our changes for that are in `patches/`; the first part makes them to Chromium's sources and compiles them before all else.
 
 A part that fails keeps its tree for five days. After a repair, start **Build** for the same system with that run's number and the part's
 number, and it goes on from there. For a machine that was lost, "Re-run failed jobs" is enough.
