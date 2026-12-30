@@ -1,0 +1,15 @@
+diff --git a/media/BUILD.gn b/media/BUILD.gn
+index 9577151..0e1f201 100644
+--- a/media/BUILD.gn
++++ b/media/BUILD.gn
+@@ -90,8 +90,9 @@ buildflag_header("media_buildflags") {
+ }
+ 
+ if (proprietary_codecs && media_use_ffmpeg) {
++  # Without FFmpeg's decoders the OS has to decode H.264 and AAC.
+   assert(
+-      ffmpeg_branding != "Chromium",
++      ffmpeg_branding != "Chromium" || !enable_ffmpeg_video_decoders,
+       "proprietary codecs and ffmpeg_branding set to Chromium are incompatible")
+ }
+ 

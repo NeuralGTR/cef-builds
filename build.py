@@ -80,7 +80,7 @@ WINDOWS_SDK_PARTS = ["DesktopCPPx86", "DesktopCPPx64", "DesktopCPParm64", "Windo
 
 # Where the system decodes H.264 and AAC, no decoder for them is built in. Chromium has the system decode H.264 where its hardware can;
 # with these patches it does so for all H.264 and AAC.
-PATCHES = {"darwin": ["demux-aac.patch", "mac-aac.patch", "mac-h264.patch"]}.get(SYSTEM.host, [])
+PATCHES = {"darwin": ["settings.patch", "demux-aac.patch", "mac-aac.patch", "mac-h264.patch"]}.get(SYSTEM.host, [])
 SYSTEM_DECODES = bool(PATCHES)
 
 ARGS = {
@@ -281,8 +281,9 @@ def fetch():
         **({"CEF_INSTALL_SYSROOT": "amd64,arm64" if SYSTEM.cpu == "arm64" else "amd64"} if LINUX else {}),
     }
     libraries()
-    run(python(), "tools/gclient_hook.py", cwd=SOURCE / "cef", env=settings)
+    # Before the build files are written, which these changes are about too.
     patch()
+    run(python(), "tools/gclient_hook.py", cwd=SOURCE / "cef", env=settings)
     print((OUT / "args.gn").read_text())
     planned = "\n".join(p.read_text() for p in (OUT / "obj/third_party/ffmpeg").rglob("*.ninja"))
     if "libavformat/mov.c" not in planned:
