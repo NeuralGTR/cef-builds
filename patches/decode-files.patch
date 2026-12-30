@@ -1,0 +1,372 @@
+diff --git a/content/renderer/BUILD.gn b/content/renderer/BUILD.gn
+index 59cebec..2cd24e7 100644
+--- a/content/renderer/BUILD.gn
++++ b/content/renderer/BUILD.gn
+@@ -92,6 +92,8 @@ target(link_target_type, "renderer") {
+     "media/renderer_web_media_player_delegate.h",
+     "media/renderer_webaudiodevice_impl.cc",
+     "media/renderer_webaudiodevice_impl.h",
++    "media/system_audio_decoder.cc",
++    "media/system_audio_decoder.h",
+     "memory_coordinator/last_resort_gc_policy.cc",
+     "memory_coordinator/last_resort_gc_policy.h",
+     "memory_reclaimer_pressure_listener.cc",
+diff --git a/content/renderer/media/audio_decoder.cc b/content/renderer/media/audio_decoder.cc
+index d7ca1c3..52cc9eb 100644
+--- a/content/renderer/media/audio_decoder.cc
++++ b/content/renderer/media/audio_decoder.cc
+@@ -9,12 +9,14 @@
+ #include <vector>
+ 
+ #include "base/containers/span_writer.h"
++#include "base/functional/bind.h"
+ #include "base/logging.h"
+ #include "base/memory/ptr_util.h"
+ #include "base/metrics/histogram_functions.h"
+ #include "base/strings/string_util.h"
+ #include "base/strings/to_string.h"
+ #include "base/time/time.h"
++#include "content/renderer/media/system_audio_decoder.h"
+ #include "media/base/audio_bus.h"
+ #include "media/base/audio_timestamp_helper.h"
+ #include "media/base/limits.h"
+@@ -39,6 +41,9 @@ std::unique_ptr<blink::WebAudioBus> DecodeAudioFileData(
+ 
+   InMemoryUrlProtocol url_protocol(base::as_byte_span(data), false);
+   auto reader = std::make_unique<AudioFileReader>(&url_protocol);
++  // FFmpeg is built without its AAC decoder.
++  reader->set_create_aac_decoder_cb(
++      base::BindOnce(&SystemAudioDecoder::Create));
+   bool open_success = reader->Open();
+   base::UmaHistogramBoolean("Media.ContentAudioDecoder.CreateReaderSuccess",
+                             open_success);
+diff --git a/content/renderer/media/system_audio_decoder.cc b/content/renderer/media/system_audio_decoder.cc
+new file mode 100644
+index 0000000..a795062
+--- /dev/null
++++ b/content/renderer/media/system_audio_decoder.cc
+@@ -0,0 +1,188 @@
++// Not Chromium's own: added by the build that has the OS decode AAC.
++
++#include "content/renderer/media/system_audio_decoder.h"
++
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/functional/callback_helpers.h"
++#include "base/memory/raw_ptr.h"
++#include "base/no_destructor.h"
++#include "base/synchronization/waitable_event.h"
++#include "base/task/single_thread_task_runner.h"
++#include "base/task/thread_pool.h"
++#include "media/base/audio_buffer.h"
++#include "media/base/audio_decoder_config.h"
++#include "media/base/decoder_buffer.h"
++#include "media/base/media_util.h"
++#include "media/mojo/clients/mojo_audio_decoder.h"
++#include "media/mojo/mojom/audio_decoder.mojom.h"
++#include "media/mojo/mojom/interface_factory.mojom.h"
++#include "mojo/public/cpp/bindings/pending_remote.h"
++#include "mojo/public/cpp/bindings/remote.h"
++#include "third_party/blink/public/common/thread_safe_browser_interface_broker_proxy.h"
++#include "third_party/blink/public/platform/platform.h"
++
++namespace content {
++
++namespace {
++
++// A thread of its own: those who wait take up threads of the pool, and a page
++// may have as many files decoded at once as it likes.
++scoped_refptr<base::SequencedTaskRunner> GetTaskRunner() {
++  static base::NoDestructor<scoped_refptr<base::SingleThreadTaskRunner>> runner(
++      base::ThreadPool::CreateSingleThreadTaskRunner(
++          {base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN},
++          base::SingleThreadTaskRunnerThreadMode::DEDICATED));
++  return *runner;
++}
++
++}  // namespace
++
++// Its callers wait for `done`, and only then read what it wrote.
++class SystemAudioDecoder::Worker {
++ public:
++  Worker() = default;
++  Worker(const Worker&) = delete;
++  Worker& operator=(const Worker&) = delete;
++  ~Worker() = default;
++
++  void Initialize(const media::AudioDecoderConfig& config,
++                  media::DecoderStatus* status,
++                  base::WaitableEvent* done) {
++    status_ = status;
++    done_ = done;
++    decoder_.reset();
++    factory_.reset();
++    blink::Platform::Current()->GetBrowserInterfaceBroker()->GetInterface(
++        factory_.BindNewPipeAndPassReceiver());
++    mojo::PendingRemote<media::mojom::AudioDecoder> remote;
++    factory_->CreateAudioDecoder(remote.InitWithNewPipeAndPassReceiver());
++    decoder_ = std::make_unique<media::MojoAudioDecoder>(
++        base::SequencedTaskRunner::GetCurrentDefault(), &media_log_,
++        std::move(remote));
++    // `decoder_` belongs to this and calls nothing once it is gone. When the
++    // other process ends, it calls back with an error.
++    decoder_->Initialize(
++        config, /*cdm_context=*/nullptr,
++        base::BindOnce(&Worker::Finish, base::Unretained(this)),
++        base::BindRepeating(&Worker::OnOutput, base::Unretained(this)),
++        base::DoNothing());
++  }
++
++  void Decode(std::vector<scoped_refptr<media::DecoderBuffer>> buffers,
++              std::vector<scoped_refptr<media::AudioBuffer>>* output,
++              media::DecoderStatus* status,
++              base::WaitableEvent* done) {
++    buffers_ = std::move(buffers);
++    next_ = 0;
++    output_ = output;
++    status_ = status;
++    done_ = done;
++    DecodeNext(media::DecoderStatus::Codes::kOk);
++  }
++
++ private:
++  void DecodeNext(media::DecoderStatus status) {
++    if (!status.is_ok() || next_ == buffers_.size()) {
++      buffers_.clear();
++      Finish(std::move(status));
++      return;
++    }
++    decoder_->Decode(
++        std::move(buffers_[next_++]),
++        base::BindOnce(&Worker::DecodeNext, base::Unretained(this)));
++  }
++
++  void OnOutput(scoped_refptr<media::AudioBuffer> buffer) {
++    if (output_) {
++      output_->push_back(std::move(buffer));
++    }
++  }
++
++  // The caller goes on at once, and what it waited with is gone then.
++  void Finish(media::DecoderStatus status) {
++    output_ = nullptr;
++    *std::exchange(status_, nullptr) = std::move(status);
++    std::exchange(done_, nullptr)->Signal();
++  }
++
++  media::NullMediaLog media_log_;
++  // The other process may end the decoder when this is gone.
++  mojo::Remote<media::mojom::InterfaceFactory> factory_;
++  std::unique_ptr<media::MojoAudioDecoder> decoder_;
++  std::vector<scoped_refptr<media::DecoderBuffer>> buffers_;
++  size_t next_ = 0;
++  raw_ptr<std::vector<scoped_refptr<media::AudioBuffer>>> output_ = nullptr;
++  raw_ptr<media::DecoderStatus> status_ = nullptr;
++  raw_ptr<base::WaitableEvent> done_ = nullptr;
++};
++
++// static
++std::unique_ptr<media::AudioDecoder> SystemAudioDecoder::Create() {
++  return std::make_unique<SystemAudioDecoder>();
++}
++
++SystemAudioDecoder::SystemAudioDecoder()
++    : task_runner_(GetTaskRunner()),
++      worker_(new Worker(), base::OnTaskRunnerDeleter(task_runner_)) {}
++
++SystemAudioDecoder::~SystemAudioDecoder() = default;
++
++bool SystemAudioDecoder::IsPlatformDecoder() const {
++  return true;
++}
++
++media::AudioDecoderType SystemAudioDecoder::GetDecoderType() const {
++  return media::AudioDecoderType::kMojo;
++}
++
++void SystemAudioDecoder::Initialize(const media::AudioDecoderConfig& config,
++                                    media::CdmContext* cdm_context,
++                                    InitCB init_cb,
++                                    const OutputCB& output_cb,
++                                    const media::WaitingCB& waiting_cb) {
++  output_cb_ = output_cb;
++  buffers_.clear();
++  media::DecoderStatus status = media::DecoderStatus::Codes::kFailed;
++  base::WaitableEvent done;
++  // `worker_` is deleted on `task_runner_`, after this.
++  task_runner_->PostTask(
++      FROM_HERE,
++      base::BindOnce(&Worker::Initialize, base::Unretained(worker_.get()),
++                     config, base::Unretained(&status),
++                     base::Unretained(&done)));
++  done.Wait();
++  std::move(init_cb).Run(std::move(status));
++}
++
++void SystemAudioDecoder::Decode(scoped_refptr<media::DecoderBuffer> buffer,
++                                DecodeCB decode_cb) {
++  const bool is_end = buffer->end_of_stream();
++  buffers_.push_back(std::move(buffer));
++  if (!is_end) {
++    std::move(decode_cb).Run(media::DecoderStatus::Codes::kOk);
++    return;
++  }
++  std::vector<scoped_refptr<media::AudioBuffer>> output;
++  media::DecoderStatus status = media::DecoderStatus::Codes::kFailed;
++  base::WaitableEvent done;
++  task_runner_->PostTask(
++      FROM_HERE,
++      base::BindOnce(&Worker::Decode, base::Unretained(worker_.get()),
++                     std::exchange(buffers_, {}), base::Unretained(&output),
++                     base::Unretained(&status), base::Unretained(&done)));
++  done.Wait();
++  for (auto& decoded : output) {
++    output_cb_.Run(std::move(decoded));
++  }
++  std::move(decode_cb).Run(std::move(status));
++}
++
++void SystemAudioDecoder::Reset(base::OnceClosure closure) {
++  // Nothing was sent yet: that happens at the end only, which waits.
++  buffers_.clear();
++  std::move(closure).Run();
++}
++
++}  // namespace content
+diff --git a/content/renderer/media/system_audio_decoder.h b/content/renderer/media/system_audio_decoder.h
+new file mode 100644
+index 0000000..dcb98bc
+--- /dev/null
++++ b/content/renderer/media/system_audio_decoder.h
+@@ -0,0 +1,52 @@
++// Not Chromium's own: added by the build that has the OS decode AAC.
++
++#ifndef CONTENT_RENDERER_MEDIA_SYSTEM_AUDIO_DECODER_H_
++#define CONTENT_RENDERER_MEDIA_SYSTEM_AUDIO_DECODER_H_
++
++#include <memory>
++#include <vector>
++
++#include "base/task/sequenced_task_runner.h"
++#include "media/base/audio_decoder.h"
++
++namespace content {
++
++// Has the OS decode a whole file, in the process where it does so for playback.
++// For media::AudioFileReader, which wants a decoder that calls back before its
++// methods return: Initialize() and the Decode() of the end wait for the other
++// process. Decode() of all else keeps the buffer until then, so that a file
++// costs one wait. An error is told at the end too, after what was decoded.
++//
++// Never use it on a thread that may not wait.
++class SystemAudioDecoder final : public media::AudioDecoder {
++ public:
++  static std::unique_ptr<media::AudioDecoder> Create();
++
++  SystemAudioDecoder();
++  ~SystemAudioDecoder() override;
++
++  // media::AudioDecoder:
++  bool IsPlatformDecoder() const override;
++  media::AudioDecoderType GetDecoderType() const override;
++  void Initialize(const media::AudioDecoderConfig& config,
++                  media::CdmContext* cdm_context,
++                  InitCB init_cb,
++                  const OutputCB& output_cb,
++                  const media::WaitingCB& waiting_cb) override;
++  void Decode(scoped_refptr<media::DecoderBuffer> buffer,
++              DecodeCB decode_cb) override;
++  void Reset(base::OnceClosure closure) override;
++
++ private:
++  class Worker;
++
++  scoped_refptr<base::SequencedTaskRunner> task_runner_;
++  // Lives on `task_runner_`.
++  std::unique_ptr<Worker, base::OnTaskRunnerDeleter> worker_;
++  std::vector<scoped_refptr<media::DecoderBuffer>> buffers_;
++  OutputCB output_cb_;
++};
++
++}  // namespace content
++
++#endif  // CONTENT_RENDERER_MEDIA_SYSTEM_AUDIO_DECODER_H_
+diff --git a/media/filters/audio_file_reader.cc b/media/filters/audio_file_reader.cc
+index 629b7dc..b47bd8e 100644
+--- a/media/filters/audio_file_reader.cc
++++ b/media/filters/audio_file_reader.cc
+@@ -89,6 +89,11 @@ bool AudioFileReader::OpenDecoder() {
+         nullptr, OpusAudioDecoder::ExecutionMode::kSynchronous);
+   }
+ 
++  if (!decoder_ && config.codec() == AudioCodec::kAAC &&
++      create_aac_decoder_cb_) {
++    decoder_ = std::move(create_aac_decoder_cb_).Run();
++  }
++
+   // By default, use the FFmpegAudioDecoder.
+   if (!decoder_) {
+     decoder_ = std::make_unique<FFmpegAudioDecoder>(
+diff --git a/media/filters/audio_file_reader.h b/media/filters/audio_file_reader.h
+index 99e6f50..129902b 100644
+--- a/media/filters/audio_file_reader.h
++++ b/media/filters/audio_file_reader.h
+@@ -7,8 +7,10 @@
+ 
+ #include <limits>
+ #include <memory>
++#include <utility>
+ #include <vector>
+ 
++#include "base/functional/callback.h"
+ #include "base/memory/raw_ptr.h"
+ #include "media/base/media_export.h"
+ #include "media/base/media_util.h"
+@@ -43,6 +45,14 @@ class MEDIA_EXPORT AudioFileReader {
+ 
+   virtual ~AudioFileReader();
+ 
++  // Makes the decoder for AAC, in place of FFmpeg's. It has to call back before
++  // its methods return, but may keep what it decodes until the end. Call this
++  // before Open().
++  using CreateDecoderCB = base::OnceCallback<std::unique_ptr<AudioDecoder>()>;
++  void set_create_aac_decoder_cb(CreateDecoderCB create_aac_decoder_cb) {
++    create_aac_decoder_cb_ = std::move(create_aac_decoder_cb);
++  }
++
+   // Open() reads the audio data format so that the sample_rate(),
+   // channels(), GetDuration(), and GetNumberOfFrames() methods can be called.
+   // It returns `true` on success.
+@@ -108,6 +118,7 @@ class MEDIA_EXPORT AudioFileReader {
+ 
+   // Destruct `glue_` after `codec_context_`.
+   std::unique_ptr<FFmpegGlue> glue_;
++  CreateDecoderCB create_aac_decoder_cb_;
+   std::unique_ptr<AudioDecoder> decoder_;
+   std::unique_ptr<AVCodecContext, ScopedPtrAVFreeContext> codec_context_;
+ 
+diff --git a/third_party/blink/renderer/modules/webaudio/base_audio_context.cc b/third_party/blink/renderer/modules/webaudio/base_audio_context.cc
+index 87cbce8..db96035 100644
+--- a/third_party/blink/renderer/modules/webaudio/base_audio_context.cc
++++ b/third_party/blink/renderer/modules/webaudio/base_audio_context.cc
+@@ -26,6 +26,7 @@
+ #include "third_party/blink/renderer/modules/webaudio/base_audio_context.h"
+ 
+ #include "base/metrics/histogram_functions.h"
++#include "base/task/task_traits.h"
+ #include "build/build_config.h"
+ #include "media/base/audio_bus.h"
+ #include "third_party/blink/public/mojom/devtools/console_message.mojom-blink.h"
+@@ -434,8 +435,11 @@ ScriptPromise<AudioBuffer> BaseAudioContext::decodeAudioData(
+     // on the main thread.  Must not modify any of the parameters except
+     // `audio_data_contents`.  They are used to associate this decoding instance
+     // with the caller to process the decoding appropriately when finished.
++    // It waits for the process where the OS decodes.
+     worker_pool::PostTask(
+         FROM_HERE,
++        {base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN,
++         base::WithBaseSyncPrimitives()},
+         CrossThreadBindOnce(
+             &DecodeOnBackgroundThread, std::move(audio_data_contents),
+             sampleRate(), MakeCrossThreadHandle(success_callback),

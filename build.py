@@ -80,7 +80,9 @@ WINDOWS_SDK_PARTS = ["DesktopCPPx86", "DesktopCPPx64", "DesktopCPParm64", "Windo
 
 # Where the system decodes H.264 and AAC, no decoder for them is built in. Chromium has the system decode H.264 where its hardware can;
 # with these patches it does so for all H.264 and AAC.
-PATCHES = {"darwin": ["settings.patch", "demux-aac.patch", "mac-aac.patch", "mac-h264.patch"]}.get(SYSTEM.host, [])
+PATCHES = {
+    "darwin": ["settings.patch", "demux-aac.patch", "mac-aac.patch", "mac-h264.patch", "decode-files.patch"]
+}.get(SYSTEM.host, [])
 SYSTEM_DECODES = bool(PATCHES)
 
 ARGS = {
