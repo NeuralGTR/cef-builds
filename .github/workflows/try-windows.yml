@@ -1,0 +1,25 @@
+name: Try Windows' decoders
+
+# What Windows' own H.264 and AAC decoders do with small streams, without Chromium (trials/windows).
+on:
+  push: { branches: [try-windows-decoders], paths: ["trials/windows/**", ".github/workflows/try-windows.yml"] }
+
+permissions:
+  contents: read
+
+jobs:
+  try:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults: { run: { shell: cmd, working-directory: trials/windows } }
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set VS=%%i
+          if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" (call "%VS%\VC\Auxiliary\Build\vcvarsall.bat" arm64) else (call "%VS%\VC\Auxiliary\Build\vcvarsall.bat" x64)
+          cl /nologo /std:c++20 /EHsc /O2 /W3 try.cc && try.exe data
