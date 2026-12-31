@@ -27,6 +27,7 @@
 #pragma comment(lib, "strmiids")
 #pragma comment(lib, "bcrypt")
 #pragma comment(lib, "ole32")
+#pragma comment(lib, "oleaut32")
 using Microsoft::WRL::ComPtr;
 using Bytes = std::vector<uint8_t>;
 
