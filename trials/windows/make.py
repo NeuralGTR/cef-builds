@@ -15,9 +15,7 @@ def run(*a):
 def packets(f):
     return [
         (int(p["pos"]), int(p["size"]))
-        for p in json.loads(
-            run("ffprobe", "-v", "error", "-show_packets", "-of", "json", f)
-        )["packets"]
+        for p in json.loads(run("ffprobe", "-v", "error", "-show_packets", "-of", "json", f))["packets"]
     ]
 
 
@@ -38,10 +36,7 @@ VIDEO = {
     "base-64x32": ("64x32", ["-profile:v", "baseline"]),
     "base-32x64": ("32x64", ["-profile:v", "baseline"]),
     "high-34x50": ("34x50", ["-profile:v", "high"]),
-    "high-1080i": (
-        "1920x1080",
-        ["-profile:v", "high", "-flags", "+ildct+ilme", "-x264-params", "tff=1"],
-    ),
+    "high-1080i": ("1920x1080", ["-profile:v", "high", "-flags", "+ildct+ilme", "-x264-params", "tff=1"]),
     "high-4k": ("3840x2160", ["-profile:v", "high", "-level", "5.1"]),
     "high-4320": ("4320x2400", ["-profile:v", "high", "-level", "5.2"]),
 }
@@ -91,39 +86,14 @@ for name, (size, args) in VIDEO.items():
     )
     times = [
         float(p["pts_time"])
-        for p in json.loads(
-            run(
-                "ffprobe",
-                "-v",
-                "error",
-                "-show_packets",
-                "-of",
-                "json",
-                f"/tmp/{name}.mp4",
-            )
-        )["packets"]
+        for p in json.loads(run("ffprobe", "-v", "error", "-show_packets", "-of", "json", f"/tmp/{name}.mp4"))[
+            "packets"
+        ]
     ]
     shown = [sorted(times).index(t) for t in times]
-    write(
-        name + ".v",
-        (size + "".join(f" {n}" for n in shown)).encode(),
-        [data[p : p + s] for p, s in packets(f)],
-    )
+    write(name + ".v", (size + "".join(f" {n}" for n in shown)).encode(), [data[p : p + s] for p, s in packets(f)])
     w, h = map(int, size.split("x"))
-    raw = run(
-        "ffmpeg",
-        "-v",
-        "error",
-        "-i",
-        f,
-        "-pix_fmt",
-        "nv12",
-        "-fps_mode",
-        "passthrough",
-        "-f",
-        "rawvideo",
-        "-",
-    )
+    raw = run("ffmpeg", "-v", "error", "-i", f, "-pix_fmt", "nv12", "-fps_mode", "passthrough", "-f", "rawvideo", "-")
     n = w * h * 3 // 2
     for i in range(0, len(raw), n):
         sums.append(f"{name} {i // n} {hashlib.md5(raw[i : i + n]).hexdigest()}")
@@ -162,12 +132,8 @@ for name, (args, rate, layout) in AUDIO.items():
         *args,
         f,
     )
-    s = json.loads(
-        run("ffprobe", "-v", "error", "-show_streams", "-show_data", "-of", "json", f)
-    )["streams"][0]
-    asc = bytes.fromhex(
-        "".join(l[10:50].replace(" ", "") for l in s["extradata"].strip().splitlines())
-    )
+    s = json.loads(run("ffprobe", "-v", "error", "-show_streams", "-show_data", "-of", "json", f))["streams"][0]
+    asc = bytes.fromhex("".join(l[10:50].replace(" ", "") for l in s["extradata"].strip().splitlines()))
     data = Path(f).read_bytes()
     write(
         name + ".a",
@@ -177,9 +143,7 @@ for name, (args, rate, layout) in AUDIO.items():
     if name in ("he", "hev2"):
         # As a stream says it that doesn't mention the doubling: plain AAC at half the rate.
         half = 7  # 22050 Hz
-        plain = struct.pack(
-            ">H", 2 << 11 | half << 7 | (1 if name == "hev2" else 2) << 3
-        )
+        plain = struct.pack(">H", 2 << 11 | half << 7 | (1 if name == "hev2" else 2) << 3)
         write(
             name + "-unsaid.a",
             struct.pack("<II", 22050, 1 if name == "hev2" else 2) + plain,
