@@ -25,5 +25,5 @@ jobs:
             elif command -v dnf; then dnf install -y -q gcc ffmpeg-free-devel || dnf install -y -q gcc libavcodec-free-devel
             elif command -v pacman; then pacman -Syu --noconfirm --needed gcc ffmpeg
             else zypper -n in -l gcc "pkgconfig(libavcodec)"; fi > /tmp/log 2>&1 || tail -30 /tmp/log
-            I=$(find /usr/include -type d -name libavcodec | head -1)
-            gcc -std=gnu2x -w -O1 -I "$(dirname "$I")" /trials/linux/try.c -o /tmp/try -ldl && /tmp/try /trials/windows/data'
+            I=$(ls -d /usr/include/libavcodec /usr/include/*/libavcodec 2>/dev/null | head -1)
+            gcc -std=gnu2x -w -O1 -I "${I%/*}" /trials/linux/try.c -o /tmp/try -ldl && /tmp/try /trials/windows/data'

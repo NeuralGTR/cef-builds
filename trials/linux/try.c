@@ -1,4 +1,5 @@
 // What a Linux system's own FFmpeg does with H.264 and AAC, without Chromium: loaded while running, as the engine would do it.
+#define _GNU_SOURCE
 #include <dlfcn.h>
 #include <glob.h>
 #include <libavcodec/avcodec.h>
@@ -21,7 +22,7 @@ static int read_all(const char* path, struct packets* p) {
   FILE* f = fopen(path, "rb"); unsigned n; memset(p, 0, sizeof *p);
   if (!f || fread(&n, 4, 1, f) != 1 || n >= sizeof p->head) return 0;
   p->head_size = fread(p->head, 1, n, f);
-  while (p->count < 400 && fread(&n, 4, 1, f) == 1) { p->data[p->count] = malloc(n); p->size[p->count++] = fread(p->data[p->count], 1, n, f); }
+  while (p->count < 400 && fread(&n, 4, 1, f) == 1) { p->data[p->count] = malloc(n); p->size[p->count] = fread(p->data[p->count], 1, n, f); ++p->count; }
   fclose(f); return 1;
 }
 static AVCodecContext* open_one(const AVCodec* codec, const void* extra, int size, int rate, int channels) {
