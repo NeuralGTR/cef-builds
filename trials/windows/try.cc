@@ -1,4 +1,5 @@
 // What Windows' own decoders for H.264 and AAC do with the streams in data/, by themselves: cl /std:c++20 /EHsc try.cc
+#define NOMINMAX
 #include <windows.h>
 #include <bcrypt.h>
 #include <codecapi.h>
