@@ -1,5 +1,6 @@
 // What a Linux system's own FFmpeg does with H.264 and AAC, without Chromium: loaded while running, as the engine would do it.
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <dlfcn.h>
 #include <glob.h>
 #include <libavcodec/avcodec.h>
@@ -11,6 +12,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
 
 #define FUNCTIONS(F) F(avcodec_version) F(avcodec_configuration) F(avcodec_find_decoder_by_name) F(avcodec_alloc_context3) F(avcodec_open2) F(avcodec_send_packet) \
   F(avcodec_receive_frame) F(avcodec_flush_buffers) F(avcodec_free_context) F(avcodec_parameters_alloc) F(avcodec_parameters_to_context) F(avcodec_parameters_free) \
@@ -90,7 +94,11 @@ static void sound(const char* path, const char* name, const AVCodec* codec) {
   }
   printf("  %-12s said %u Hz %u ch, %d packets: %d frames, %d samples, %d Hz %d ch format %d, %d refused\n", name, rate, channels, p.count, frames, samples, r, ch, format, bad);
 }
+static int count_in(const char* folder) { DIR* d = opendir(folder); int n = -2; while (d && readdir(d)) ++n; if (d) closedir(d); return n; }
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
+static long memory(void) { char l[200]; long sum = 0, kb; FILE* f = fopen("/proc/self/smaps_rollup", "r"); while (f && fgets(l, sizeof l, f)) if (sscanf(l, "Private_Dirty: %ld", &kb) == 1) sum = kb; if (f) fclose(f); return sum; }
 int main(int argc, char** argv) {
+  double start = now(); int fds = count_in("/proc/self/fd"); long before = memory();
   char file[4096]; snprintf(file, sizeof file, "%s/sums.txt", argv[1]); FILE* f = fopen(file, "r"); if (f) { sums[fread(sums, 1, sizeof sums - 1, f)] = 0; fclose(f); }
   snprintf(file, sizeof file, "libavcodec.so.%d", LIBAVCODEC_VERSION_MAJOR);
   void* codec = dlopen(file, RTLD_NOW | RTLD_LOCAL); if (!codec) { printf("NOT LOADED %s\n", dlerror()); return 1; }
@@ -99,6 +107,7 @@ int main(int argc, char** argv) {
 #define FROM_CODEC(f) if (!(p_##f = dlsym(codec, #f))) printf("missing " #f "\n");
 #define FROM_UTIL(f) if (!(p_##f = dlsym(util, #f))) printf("missing " #f "\n");
   FUNCTIONS(FROM_CODEC) OF_UTIL(FROM_UTIL)
+  printf("loading: %.0f ms, %ld KB, %d threads, %d files more open\n", now() - start, memory() - before, count_in("/proc/self/task"), count_in("/proc/self/fd") - fds);
   p_av_log_set_level(AV_LOG_QUIET);
   unsigned v = p_avcodec_version(); Dl_info where; dladdr((void*)p_avcodec_version, &where);
   printf("libavcodec %u.%u.%u from %s\n", v >> 16, v >> 8 & 255, v & 255, where.dli_fname);
@@ -108,9 +117,9 @@ int main(int argc, char** argv) {
 #define AT(f) printf(" " #f "=%zu", offsetof(AVFrame, f));
   printf("AVFrame:"); AT(extended_data) AT(height) AT(sample_aspect_ratio) AT(color_range) AT(color_primaries) AT(color_trc) AT(colorspace) AT(crop_top) AT(sample_rate) AT(buf) AT(flags)
 #if LIBAVCODEC_VERSION_INT < AV_VERSION_INT(59, 24, 100)
-  AT(channels)
+  AT(channel_layout) AT(channels)
 #else
-  AT(ch_layout) AT(ch_layout.nb_channels)
+  AT(ch_layout.u.mask) AT(ch_layout.nb_channels)
 #endif
   printf("\nAVCodecParameters: type=%zu id=%zu; AVCodec: type=%zu id=%zu; H264=%d AAC=%d FLTP=%d\nformats:", offsetof(AVCodecParameters, codec_type), offsetof(AVCodecParameters, codec_id), offsetof(AVCodec, type), offsetof(AVCodec, id), AV_CODEC_ID_H264, AV_CODEC_ID_AAC, AV_SAMPLE_FMT_FLTP);
   const char* formats[] = {"yuv420p", "yuvj420p", "yuv422p", "yuvj422p", "yuv444p", "yuvj444p", "yuv420p10le", "yuv422p10le", "yuv444p10le"};
