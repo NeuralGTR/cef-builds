@@ -221,6 +221,37 @@ static void Audio(const std::filesystem::path& p) {
   for (auto n : sizes) printf(" %zu", n); printf("\n");
 }
 
+// As in Chromium's thread pool: a thread without COM, the decoder by its class, and two streams one after the other.
+static DWORD WINAPI Bare(void* path) {
+  ComPtr<IMFTransform> t;
+  printf("== by its class\n  without COM %08lx\n", CoCreateInstance(__uuidof(CMSH264DecoderMFT), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&t)));
+  CO_MTA_USAGE_COOKIE cookie; HRESULT hr = CoIncrementMTAUsage(&cookie);
+  printf("  with its use counted %08lx %08lx\n", hr, CoCreateInstance(__uuidof(CMSH264DecoderMFT), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&t)));
+  if (!t) return 1;
+  auto all = Read(*(std::filesystem::path*)path);
+  ComPtr<IMFMediaType> in; MFCreateMediaType(&in);
+  in->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video); in->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264); MFSetAttributeSize(in.Get(), MF_MT_FRAME_SIZE, 640, 360);
+  in->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_MixedInterlaceOrProgressive);
+  Picture v{}; printf("  input %08lx output %08lx\n", t->SetInputType(0, in.Get(), 0), VideoOutput(t.Get(), v));
+  for (int round = 0; round < 3; ++round) {
+    int got = 0; LONGLONG first = -99, last = -99;
+    auto pump = [&] {
+      for (;;) {
+        MFT_OUTPUT_STREAM_INFO info{}; t->GetOutputStreamInfo(0, &info); auto s = Sample(nullptr, info.cbSize, 0, 0);
+        MFT_OUTPUT_DATA_BUFFER o{}; o.pSample = s.Get(); DWORD status = 0; HRESULT r = t->ProcessOutput(0, 1, &o, &status);
+        if (r == MF_E_TRANSFORM_STREAM_CHANGE) { VideoOutput(t.Get(), v); continue; }
+        if (FAILED(r)) return r;
+        s->GetSampleTime(&last); if (!got++) first = last;
+      }
+    };
+    // The second round starts before zero, as a cut video does.
+    for (size_t i = 1; i < all.size(); ++i) { auto s = Sample(all[i].data(), all[i].size(), ((LONGLONG)i - (round == 1 ? 5 : 1)) * 1000000 + 10, 1000000); t->ProcessInput(0, s.Get(), 0); pump(); }
+    HRESULT drain = t->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0); HRESULT end = pump(); HRESULT flush = t->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+    printf("  round %d: %d out, times %lld to %lld, drain %08lx end %08lx flush %08lx\n", round, got, first, last, drain, end, flush);
+  }
+  return 0;
+}
+
 // The libraries that came in since the last time.
 static void Loaded(const char* after) {
   static std::set<std::string> known;
@@ -232,6 +263,8 @@ static void Loaded(const char* after) {
 
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
+  std::filesystem::path one = "data/high-360.v"; MFStartup(MF_VERSION, MFSTARTUP_LITE);
+  HANDLE bare = CreateThread(nullptr, 0, Bare, &one, 0, nullptr); WaitForSingleObject(bare, INFINITE);
   CoInitializeEx(nullptr, COINIT_MULTITHREADED);
   printf("MFStartup %08lx\n", MFStartup(MF_VERSION, MFSTARTUP_LITE));
   Loaded("start");
