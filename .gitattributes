@@ -1,0 +1,2 @@
+# Git on Windows would give these other line ends, and then they fit nothing.
+*.patch -text

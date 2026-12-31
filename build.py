@@ -52,7 +52,9 @@ if PLATFORM not in SYSTEMS:
 SYSTEM = SYSTEMS[PLATFORM]
 
 # The same folder in every job: the build files name it. A short one on Windows, whose programs stop at 260 letters.
-TREE = Path(os.environ.get("CEF_TREE") or ("C:/cef" if WINDOWS else Path.home() / "cef-tree"))
+TREE = Path(
+    os.environ.get("CEF_TREE") or ("C:/cef" if WINDOWS else Path.home() / "cef-tree")
+)
 # On Windows GitHub's own folder for this is on a second, small disk.
 TEMP = Path("C:/cef-temp" if WINDOWS else os.environ.get("RUNNER_TEMP", "/tmp"))
 PACKED = TEMP / "packed-tree"
@@ -64,7 +66,12 @@ ARCH_FLAG = f"--{SYSTEM.cpu}-build"
 OUT = SOURCE / "out" / CONFIG
 NINJA = SOURCE / "third_party" / "ninja" / ("ninja.exe" if WINDOWS else "ninja")
 # What CEF's automate-git.py builds before its make_distrib.py packs it.
-TARGETS = ["cefclient", *{"win32": ["bootstrap", "bootstrapc"], "linux": ["chrome_sandbox"]}.get(SYSTEM.host, [])]
+TARGETS = [
+    "cefclient",
+    *{"win32": ["bootstrap", "bootstrapc"], "linux": ["chrome_sandbox"]}.get(
+        SYSTEM.host, []
+    ),
+]
 
 # CEF's branch 8127 is made for this Xcode. Its path is in every compile command, so it gets a fixed one.
 XCODE = os.environ.get("XCODE_VERSION", "27.0")
@@ -76,12 +83,30 @@ WINDOWS_SDK_SETUP = (
     "https://download.microsoft.com/download/38ab8f6d-3676-4860-ae84-3361308b9d7f/"
     "KIT_BUNDLE_WINDOWSSDK_MEDIACREATION/winsdksetup.exe"
 )
-WINDOWS_SDK_PARTS = ["DesktopCPPx86", "DesktopCPPx64", "DesktopCPParm64", "WindowsDesktopDebuggers"]
+WINDOWS_SDK_PARTS = [
+    "DesktopCPPx86",
+    "DesktopCPPx64",
+    "DesktopCPParm64",
+    "WindowsDesktopDebuggers",
+]
 
 # Where the system decodes H.264 and AAC, no decoder for them is built in. Chromium has the system decode H.264 where its hardware can;
 # with these patches it does so for all H.264 and AAC.
 PATCHES = {
-    "darwin": ["settings.patch", "demux-aac.patch", "mac-aac.patch", "mac-h264.patch", "decode-files.patch"]
+    "darwin": [
+        "settings.patch",
+        "demux-aac.patch",
+        "mac-aac.patch",
+        "mac-h264.patch",
+        "decode-files.patch",
+    ],
+    "win32": [
+        "settings.patch",
+        "demux-aac.patch",
+        "win-aac.patch",
+        "win-h264.patch",
+        "decode-files.patch",
+    ],
 }.get(SYSTEM.host, [])
 SYSTEM_DECODES = bool(PATCHES)
 
@@ -91,7 +116,11 @@ ARGS = {
     "proprietary_codecs": "true",
     # FFmpeg reads MP4 files either way. OpenH264 is what Chromium makes H.264 with, and calls between browsers read it with FFmpeg.
     **(
-        {"ffmpeg_branding": "Chromium", "enable_ffmpeg_video_decoders": "false", "media_use_openh264": "false"}
+        {
+            "ffmpeg_branding": "Chromium",
+            "enable_ffmpeg_video_decoders": "false",
+            "media_use_openh264": "false",
+        }
         if SYSTEM_DECODES
         else {"ffmpeg_branding": "Chrome"}
     ),
@@ -108,7 +137,9 @@ DECODERS_SAY = [b"enable_er", b"nal_length_size", b"dual_mono_mode", b"[OpenH264
 UNUSED = ["third_party/blink/web_tests", "chrome/test/data", "content/test/data"]
 
 # Windows needs longer to put the tree into files, which has to fit into the six hours too.
-STOP_AFTER_MINUTES = int(os.environ.get("STOP_AFTER_MINUTES") or (270 if WINDOWS else 295))
+STOP_AFTER_MINUTES = int(
+    os.environ.get("STOP_AFTER_MINUTES") or (270 if WINDOWS else 295)
+)
 # The tree grew to 45 GB on a Mac, and some of its packed files lie beside it for a while.
 NEEDED = 60e9
 PART_SIZE = "1024m"
@@ -116,11 +147,18 @@ PART_SIZE = "1024m"
 
 def run(*command, cwd=None, env=None, check=True):
     print("+", " ".join(str(c) for c in command), flush=True)
-    return subprocess.run([str(c) for c in command], cwd=cwd, env={**os.environ, **(env or {})}, check=check)
+    return subprocess.run(
+        [str(c) for c in command],
+        cwd=cwd,
+        env={**os.environ, **(env or {})},
+        check=check,
+    )
 
 
 def answer(*command, cwd=None):
-    return subprocess.run([str(c) for c in command], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+    return subprocess.run(
+        [str(c) for c in command], cwd=cwd, check=True, capture_output=True, text=True
+    ).stdout.strip()
 
 
 def give(name, value):
@@ -151,7 +189,9 @@ def space():
 def parse_version(text):
     """The branch and the commit that a version of CEF names."""
     text = text.strip()
-    found = re.fullmatch(r"\d+\.\d+\.\d+\+g([0-9a-f]+)\+chromium-\d+\.\d+\.(\d+)\.\d+", text)
+    found = re.fullmatch(
+        r"\d+\.\d+\.\d+\+g([0-9a-f]+)\+chromium-\d+\.\d+\.(\d+)\.\d+", text
+    )
     if not found:
         sys.exit(f"Not a version of CEF: {text!r}")
     return text, found[2], found[1]
@@ -177,14 +217,18 @@ def unneeded():
         "win32": ["C:/Android", "C:/Program Files (x86)/Android", "C:/ghcup", "C:/Program Files/dotnet", "C:/Miniconda"],
     }[SYSTEM.host]  # fmt: skip
     cache = os.environ.get("RUNNER_TOOL_CACHE")
-    return [Path(f) for f in folders] + ([p for p in Path(cache).iterdir() if p.name != "Python"] if cache else [])
+    return [Path(f) for f in folders] + (
+        [p for p in Path(cache).iterdir() if p.name != "Python"] if cache else []
+    )
 
 
 def prepare_mac():
     """Keeps one Xcode."""
     wanted = Path(f"/Applications/Xcode_{XCODE}.app")
     if not wanted.exists():
-        sys.exit(f"No Xcode {XCODE} here, only: {sorted(p.name for p in Path('/Applications').glob('Xcode*'))}")
+        sys.exit(
+            f"No Xcode {XCODE} here, only: {sorted(p.name for p in Path('/Applications').glob('Xcode*'))}"
+        )
     wanted = wanted.resolve()
     for app in Path("/Applications").glob("Xcode*.app"):
         if app.is_symlink() or app.resolve() != wanted:
@@ -195,14 +239,22 @@ def prepare_mac():
     run("sudo", "mdutil", "-a", "-i", "off", check=False)
     run("xcrun", "simctl", "delete", "all", check=False)
     run("sudo", "xcrun", "simctl", "runtime", "delete", "all", check=False)
-    missing = [package for tool, package in {"gtar": "gnu-tar", "zstd": "zstd"}.items() if not shutil.which(tool)]
+    missing = [
+        package
+        for tool, package in {"gtar": "gnu-tar", "zstd": "zstd"}.items()
+        if not shutil.which(tool)
+    ]
     if missing:
         run("brew", "install", *missing)
 
 
 def prepare_windows():
     """Installs the Windows SDK, and has Git leave files as they are."""
-    for key, value in {"core.autocrlf": "false", "core.filemode": "false", "core.longpaths": "true"}.items():
+    for key, value in {
+        "core.autocrlf": "false",
+        "core.filemode": "false",
+        "core.longpaths": "true",
+    }.items():
         run("git", "config", "--global", key, value)
     kits = Path("C:/Program Files (x86)/Windows Kits/10")
     if not (kits / "Include" / WINDOWS_SDK).exists():
@@ -214,12 +266,17 @@ def prepare_windows():
             f"$s = Get-AuthenticodeSignature -LiteralPath '{setup}';"
             "\"$($s.Status)|$($s.SignerCertificate.GetNameInfo('SimpleName', $false))\""
         )
-        signed = answer("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", look)
+        signed = answer(
+            "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", look
+        )
         if signed != "Valid|Microsoft Corporation":
             sys.exit(f"The Windows SDK's installer isn't signed by Microsoft: {signed}")
         parts = [f"OptionId.{part}" for part in WINDOWS_SDK_PARTS]
         run(setup, "/features", *parts, "/quiet", "/norestart", "/ceip", "off")
-    if not (kits / "Include" / WINDOWS_SDK).exists() or not (kits / "Debuggers").exists():
+    if (
+        not (kits / "Include" / WINDOWS_SDK).exists()
+        or not (kits / "Debuggers").exists()
+    ):
         sys.exit(f"The Windows SDK {WINDOWS_SDK} with its debuggers isn't there")
 
 
@@ -250,7 +307,15 @@ def libraries():
     """What Chromium is built with on Linux, as its own script installs it. Each job is on a new machine."""
     if LINUX:
         script = SOURCE / "build/install-build-deps.py"
-        run("sudo", sys.executable, script, "--no-prompt", "--no-arm", "--no-chromeos-fonts", "--no-syms")
+        run(
+            "sudo",
+            sys.executable,
+            script,
+            "--no-prompt",
+            "--no-arm",
+            "--no-chromeos-fonts",
+            "--no-syms",
+        )
 
 
 def python():
@@ -280,19 +345,29 @@ def fetch():
         "GN_OUT_CONFIGS": CONFIG,
         SYSTEM.setting: "1",
         # The tools that run while building are for this machine's processor, and those need its libraries too.
-        **({"CEF_INSTALL_SYSROOT": "amd64,arm64" if SYSTEM.cpu == "arm64" else "amd64"} if LINUX else {}),
+        **(
+            {"CEF_INSTALL_SYSROOT": "amd64,arm64" if SYSTEM.cpu == "arm64" else "amd64"}
+            if LINUX
+            else {}
+        ),
     }
     libraries()
     # Before the build files are written, which these changes are about too.
     patch()
     run(python(), "tools/gclient_hook.py", cwd=SOURCE / "cef", env=settings)
     print((OUT / "args.gn").read_text())
-    planned = "\n".join(p.read_text() for p in (OUT / "obj/third_party/ffmpeg").rglob("*.ninja"))
+    planned = "\n".join(
+        p.read_text() for p in (OUT / "obj/third_party/ffmpeg").rglob("*.ninja")
+    )
     if "libavformat/mov.c" not in planned:
-        sys.exit("The build files leave out what reads MP4 files, or they are elsewhere now")
+        sys.exit(
+            "The build files leave out what reads MP4 files, or they are elsewhere now"
+        )
     for source in DECODERS:
         if (source in planned) == SYSTEM_DECODES:
-            sys.exit(f"{source} is {'in' if SYSTEM_DECODES else 'not in'} the build files")
+            sys.exit(
+                f"{source} is {'in' if SYSTEM_DECODES else 'not in'} the build files"
+            )
     drop_unused()
     space()
 
@@ -307,12 +382,17 @@ def patch():
 def patched():
     """The files our changes are in, as ninja wants to hear it for "what is made of this one"."""
     text = "".join((HERE / "patches" / name).read_text() for name in PATCHES)
-    return [f"../../{path}^" for path in re.findall(r"^\+\+\+ b/(.+\.cc)$", text, re.MULTILINE)]
+    return [
+        f"../../{path}^"
+        for path in re.findall(r"^\+\+\+ b/(.+\.cc)$", text, re.MULTILINE)
+    ]
 
 
 def buildable():
     """Whether ninja finds every file it needs, without building."""
-    dry = subprocess.run([NINJA, "-C", OUT, "-n", *TARGETS], check=False, stdout=subprocess.DEVNULL)
+    dry = subprocess.run(
+        [NINJA, "-C", OUT, "-n", *TARGETS], check=False, stdout=subprocess.DEVNULL
+    )
     return dry.returncode == 0
 
 
@@ -355,7 +435,10 @@ def forget_typescript():
     """TypeScript's own record of what it wrote. Chromium deletes it after each step, but not when the step is stopped in between.
     Ninja deletes the files of that step, and with the record there TypeScript would take them as written and end without them."""
     for path in OUT.rglob("*.tsbuildinfo"):
-        print(f"Left by a step that was stopped: {path.relative_to(OUT).as_posix()}", flush=True)
+        print(
+            f"Left by a step that was stopped: {path.relative_to(OUT).as_posix()}",
+            flush=True,
+        )
         path.unlink()
 
 
@@ -369,7 +452,9 @@ def compile_tree():
     os.environ["DEPOT_TOOLS_UPDATE"] = "0"
     until = time.monotonic() + left
     # Our own changes first: a mistake in them shows within the hour, and not after most of a day.
-    state = compile_until([NINJA, "-C", OUT, *patched()], left) if PATCHES else "finished"
+    state = (
+        compile_until([NINJA, "-C", OUT, *patched()], left) if PATCHES else "finished"
+    )
     if state == "finished":
         state = compile_until([NINJA, "-C", OUT, *TARGETS], until - time.monotonic())
     space()
@@ -392,13 +477,19 @@ def library():
 
 def said_in(path, words):
     """Which of these words are in a file."""
-    with open(path, "rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as content:
+    with (
+        open(path, "rb") as file,
+        mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as content,
+    ):
         return [word for word in words if content.find(word) >= 0]
 
 
 def check():
     """Whether the decoders are where they belong: in the library, or not in it."""
-    built = {p.name for p in (OUT / "obj/third_party/ffmpeg").rglob("*.obj" if WINDOWS else "*.o")}
+    built = {
+        p.name
+        for p in (OUT / "obj/third_party/ffmpeg").rglob("*.obj" if WINDOWS else "*.o")
+    }
     ending = "obj" if WINDOWS else "o"
     if f"mov.{ending}" not in built:
         sys.exit("What reads MP4 files wasn't compiled")
@@ -433,7 +524,9 @@ def package():
     name = archive_name()
     shutil.move(made / name, RESULT / name)
     shutil.copy(OUT / "args.gn", RESULT / f"{name}.args.gn")
-    (RESULT / f"{name}.sha256").write_text(f"{digest(RESULT / name)}  {name}\n", newline="\n")
+    (RESULT / f"{name}.sha256").write_text(
+        f"{digest(RESULT / name)}  {name}\n", newline="\n"
+    )
     for file in sorted(RESULT.iterdir()):
         print(f"{file.stat().st_size:>12} {file.name}")
 
@@ -449,7 +542,11 @@ def only_kept(said):
     """Whether tar complained of nothing but files that it packed and couldn't delete."""
     lines = [line for line in said.splitlines() if line.strip()]
     kept = [line for line in lines if re.search(r": Cannot (unlink|rmdir): ", line)]
-    end = [line for line in lines if line.endswith(": Exiting with failure status due to previous errors")]
+    end = [
+        line
+        for line in lines
+        if line.endswith(": Exiting with failure status due to previous errors")
+    ]
     return bool(kept) and len(kept) + len(end) == len(lines)
 
 
@@ -471,7 +568,9 @@ def pipe(*commands):
                 before.close()
             before = process.stdout
             running.append((command, process))
-        failed = [str(command[0]) for command, process in running if process.wait() != 0]
+        failed = [
+            str(command[0]) for command, process in running if process.wait() != 0
+        ]
         said.seek(0)
         words = said.read()
         print(words, end="", flush=True)
@@ -483,10 +582,16 @@ def pipe(*commands):
 
 def take_links():
     """Takes the links out of the tree and lists them. Git's tar on Windows can't unpack one before what it leads to."""
-    every = (Path(folder, name) for folder, folders, files in os.walk(TREE) for name in folders + files)
+    every = (
+        Path(folder, name)
+        for folder, folders, files in os.walk(TREE)
+        for name in folders + files
+    )
     links = [p for p in every if p.is_symlink() or p.is_junction()]
     # All of them are read before the first goes, as one can lead to another.
-    listed = [[p.relative_to(TREE).as_posix(), os.readlink(p), p.is_dir()] for p in links]
+    listed = [
+        [p.relative_to(TREE).as_posix(), os.readlink(p), p.is_dir()] for p in links
+    ]
     for p in links:
         p.unlink()
     return listed
@@ -496,7 +601,9 @@ def end_compilers(patience=60):
     """On Windows a compiler can outlive ninja when its time is up, and holds the file it was writing, which nobody needs."""
     if WINDOWS:
         for name in ("clang-cl.exe", "lld-link.exe", "rustc.exe"):
-            subprocess.run(["taskkill", "/F", "/T", "/IM", name], check=False, capture_output=True)
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/IM", name], check=False, capture_output=True
+            )
     until = time.monotonic() + patience
     while True:
         for path in OUT.rglob("*.obj.tmp"):
@@ -522,14 +629,19 @@ def pack():
         [tool("split"), "-a", "3", "-b", PART_SIZE, "-", (PACKED / "part-").as_posix()],
     )
     parts = sorted(PACKED.glob("part-*"))
-    (PACKED / "sums").write_text("".join(f"{digest(p)}  {p.name}\n" for p in parts), newline="\n")
+    (PACKED / "sums").write_text(
+        "".join(f"{digest(p)}  {p.name}\n" for p in parts), newline="\n"
+    )
     print(f"{len(parts)} files, {sum(p.stat().st_size for p in parts) / 1e9:.1f} GB")
 
 
 def unpack():
     there = {p.name for p in PACKED.glob("part-*")}
     if (PACKED / "sums").exists():
-        listed = dict(reversed(line.split()) for line in (PACKED / "sums").read_text().splitlines())
+        listed = dict(
+            reversed(line.split())
+            for line in (PACKED / "sums").read_text().splitlines()
+        )
     else:
         # The part ended before it wrote them. zstd has a sum of its own, and it and tar end with an error when something is missing.
         print("Without the parts' sums", flush=True)
@@ -539,9 +651,15 @@ def unpack():
     for name, sum_ in listed.items():
         if sum_ and digest(PACKED / name) != sum_:
             sys.exit(f"{name} isn't what was packed")
-    unpacking = subprocess.Popen(["zstd", "-dq", "--long=27", "-c"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    unpacking = subprocess.Popen(
+        ["zstd", "-dq", "--long=27", "-c"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    )
     # Started there, as Git's tar can't be sent to "C:/" with -C when it unpacks.
-    writing = subprocess.Popen([str(tool("tar")), "-xf", "-"], stdin=unpacking.stdout, cwd=TREE.parent)
+    writing = subprocess.Popen(
+        [str(tool("tar")), "-xf", "-"], stdin=unpacking.stdout, cwd=TREE.parent
+    )
     unpacking.stdout.close()
     for name in sorted(listed):
         with open(PACKED / name, "rb") as part:

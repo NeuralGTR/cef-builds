@@ -14,7 +14,9 @@ import build
 class Build(unittest.TestCase):
     def test_version_names_branch_and_commit(self):
         name, branch, commit = build.version()
-        self.assertEqual((branch, commit), (name.split(".")[-2], name.split("+g")[1].split("+")[0]))
+        self.assertEqual(
+            (branch, commit), (name.split(".")[-2], name.split("+g")[1].split("+")[0])
+        )
         with self.assertRaises(SystemExit):
             build.parse_version("158.0.7")
 
@@ -31,18 +33,33 @@ class Build(unittest.TestCase):
             "linuxarm64": "Release_GN_arm64 --arm64-build CEF_ENABLE_ARM64 cefclient chrome_sandbox",
         }
         for name in ("build", "publish"):
-            offered = re.search(r"options: \[(.*)\]", (root / f".github/workflows/{name}.yml").read_text())
+            offered = re.search(
+                r"options: \[(.*)\]",
+                (root / f".github/workflows/{name}.yml").read_text(),
+            )
             self.assertEqual(offered[1].split(", "), list(want))
         for system, its in want.items():
             env = {**os.environ, "CEF_SYSTEM": system}
             said = subprocess.run(
-                [sys.executable, "-c", look], cwd=root, env=env, check=True, capture_output=True, text=True
+                [sys.executable, "-c", look],
+                cwd=root,
+                env=env,
+                check=True,
+                capture_output=True,
+                text=True,
             )
-            self.assertEqual(said.stdout.strip(), f"cef_binary_{build.version()[0]}_{system}_minimal.tar.bz2 {its}")
+            self.assertEqual(
+                said.stdout.strip(),
+                f"cef_binary_{build.version()[0]}_{system}_minimal.tar.bz2 {its}",
+            )
         env = {**os.environ, "CEF_SYSTEM": "windows"}
         self.assertNotEqual(
             subprocess.run(
-                [sys.executable, "-c", look], check=False, cwd=root, env=env, capture_output=True
+                [sys.executable, "-c", look],
+                check=False,
+                cwd=root,
+                env=env,
+                capture_output=True,
             ).returncode,
             0,
         )
@@ -54,18 +71,38 @@ class Build(unittest.TestCase):
         for system in build.SYSTEMS:
             env = {**os.environ, "CEF_SYSTEM": system}
             said = subprocess.run(
-                [sys.executable, "-c", look], cwd=root, env=env, check=True, capture_output=True, text=True
+                [sys.executable, "-c", look],
+                cwd=root,
+                env=env,
+                check=True,
+                capture_output=True,
+                text=True,
             ).stdout.split()
-            mac = system.startswith("macos")
-            self.assertEqual(said[:2], ["Chromium" if mac else "Chrome", "true"], system)
-            self.assertEqual(int(said[2]) > 0, mac, system)
-            self.assertEqual("../../media/filters/mac/audio_toolbox_audio_decoder.cc^" in said, mac, system)
+            mac, windows = system.startswith("macos"), system.startswith("windows")
+            self.assertEqual(
+                said[:2], ["Chromium" if mac or windows else "Chrome", "true"], system
+            )
+            self.assertEqual(int(said[2]) > 0, mac or windows, system)
+            self.assertEqual(
+                "../../media/filters/mac/audio_toolbox_audio_decoder.cc^" in said,
+                mac,
+                system,
+            )
+            self.assertEqual(
+                "../../media/filters/win/media_foundation_video_decoder.cc^" in said,
+                windows,
+                system,
+            )
 
     def test_a_decoder_in_a_library_is_found(self):
         with tempfile.TemporaryDirectory() as folder:
             its = Path(folder, "library")
-            its.write_bytes(b"\0" * 5000 + b"enable_er\0" + b"\1" * 5000 + b"[OpenH264] this")
-            self.assertEqual(build.said_in(its, build.DECODERS_SAY), [b"enable_er", b"[OpenH264]"])
+            its.write_bytes(
+                b"\0" * 5000 + b"enable_er\0" + b"\1" * 5000 + b"[OpenH264] this"
+            )
+            self.assertEqual(
+                build.said_in(its, build.DECODERS_SAY), [b"enable_er", b"[OpenH264]"]
+            )
             its.write_bytes(b"nothing")
             self.assertEqual(build.said_in(its, build.DECODERS_SAY), [])
 
@@ -82,8 +119,13 @@ class Build(unittest.TestCase):
     def test_compiling_ends_in_the_state_the_next_job_reads(self):
         python = [sys.executable, "-c"]
         self.assertEqual(build.compile_until([*python, "pass"], 30), "finished")
-        self.assertEqual(build.compile_until([*python, "raise SystemExit(1)"], 30), "failed")
-        self.assertEqual(build.compile_until([*python, "import time; time.sleep(60)"], 0.5), "running")
+        self.assertEqual(
+            build.compile_until([*python, "raise SystemExit(1)"], 30), "failed"
+        )
+        self.assertEqual(
+            build.compile_until([*python, "import time; time.sleep(60)"], 0.5),
+            "running",
+        )
 
     def test_a_step_that_was_stopped_leaves_no_record_to_the_next_part(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -99,12 +141,20 @@ class Build(unittest.TestCase):
                 return "finished"
 
             with (
-                mock.patch.multiple(build, TREE=out, OUT=out, libraries=mock.DEFAULT, compile_until=ninja),
+                mock.patch.multiple(
+                    build,
+                    TREE=out,
+                    OUT=out,
+                    libraries=mock.DEFAULT,
+                    compile_until=ninja,
+                ),
                 mock.patch.dict(os.environ),
             ):
                 build.compile_tree()
             # Our own changes are compiled on their own first, where there are any.
-            self.assertEqual(seen, [["tsconfig_build_ts.json"]] * (2 if build.PATCHES else 1))
+            self.assertEqual(
+                seen, [["tsconfig_build_ts.json"]] * (2 if build.PATCHES else 1)
+            )
 
     def test_a_tree_comes_back_as_it_was(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -118,7 +168,11 @@ class Build(unittest.TestCase):
             (tree / "tool").write_text("#!/bin/sh\n")
             (tree / "tool").chmod(0o755)
             # Packed before what they lead to; one leads to a folder and one nowhere.
-            links = {"a-link": str(Path("out/a.o")), "b-link": "out", "c-link": "nowhere"}
+            links = {
+                "a-link": str(Path("out/a.o")),
+                "b-link": "out",
+                "c-link": "nowhere",
+            }
             for name, target in links.items():
                 (tree / name).symlink_to(target, target_is_directory=target == "out")
             os.utime(tree / "out/a.o", ns=(1, 1_700_000_000_123_456_000))
@@ -129,7 +183,9 @@ class Build(unittest.TestCase):
                 self.assertGreater(len(list(packed.glob("part-*"))), 2)
                 build.unpack()
                 self.assertEqual((tree / "out/a.o").read_bytes(), before)
-                self.assertEqual((tree / "out/a.o").stat().st_mtime_ns, 1_700_000_000_123_456_000)
+                self.assertEqual(
+                    (tree / "out/a.o").stat().st_mtime_ns, 1_700_000_000_123_456_000
+                )
                 self.assertEqual({n: os.readlink(tree / n) for n in links}, links)
                 self.assertEqual((tree / "a-link").read_bytes(), before)
                 self.assertEqual([f.name for f in (tree / "b-link").iterdir()], ["a.o"])
@@ -151,7 +207,9 @@ class Build(unittest.TestCase):
             held.mkdir(parents=True)
             (held / "a.o").write_bytes(b"whole")
             (tree / "out/half.obj.tmp").write_bytes(b"half")
-            with mock.patch.multiple(build, TREE=tree, OUT=tree / "out", PACKED=packed, PART_SIZE="100k"):
+            with mock.patch.multiple(
+                build, TREE=tree, OUT=tree / "out", PACKED=packed, PART_SIZE="100k"
+            ):
                 # On Windows a program that has it open keeps it, elsewhere a folder that nobody may write in.
                 with open(held / "a.o", "rb"):
                     held.chmod(0o555)
@@ -168,7 +226,10 @@ class Build(unittest.TestCase):
                 held.chmod(0o755)
                 # What is damaged or not all there is found without them too.
                 last = max(n for n in whole if n.startswith("part-"))
-                for bad in (whole[last][:-1], whole[last][:-9] + b"x" + whole[last][-8:]):
+                for bad in (
+                    whole[last][:-1],
+                    whole[last][:-9] + b"x" + whole[last][-8:],
+                ):
                     for name, content in {**whole, last: bad}.items():
                         (packed / name).write_bytes(content)
                     with self.assertRaises(SystemExit):
@@ -178,7 +239,9 @@ class Build(unittest.TestCase):
         kept = "tar: a/b.tmp: Cannot unlink: Permission denied\n"
         end = "tar: Exiting with failure status due to previous errors\n"
         self.assertTrue(build.only_kept(kept + end))
-        self.assertTrue(build.only_kept(kept + "tar: a: Cannot rmdir: Directory not empty\n" + end))
+        self.assertTrue(
+            build.only_kept(kept + "tar: a: Cannot rmdir: Directory not empty\n" + end)
+        )
         for more in (
             "tar: a/c: Cannot open: Permission denied\n",
             "tar: a/c: File shrank by 9 bytes; padding with zeros\n",

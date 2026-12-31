@@ -17,7 +17,7 @@ jobs:
     timeout-minutes: 15
     defaults: { run: { shell: cmd, working-directory: trials/windows } }
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with: { persist-credentials: false }
       - run: |
           for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set VS=%%i

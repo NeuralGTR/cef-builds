@@ -1,0 +1,140 @@
+diff --git a/media/base/win/mf_initializer.cc b/media/base/win/mf_initializer.cc
+index dcb2042..f556f77 100644
+--- a/media/base/win/mf_initializer.cc
++++ b/media/base/win/mf_initializer.cc
+@@ -160,7 +160,19 @@ bool PreSandboxMediaFoundationInitialization() {
+       ::CreateMutex(/*lpMutexAttributes=*/nullptr, /*bInitialOwner=*/false,
+                     L"mfx_d3d_mutex"));
+ 
+-  return LoadMediaFoundationLibraries();
++  if (!LoadMediaFoundationLibraries()) {
++    return false;
++  }
++
++  // The OS's decoders for H.264 and AAC, which nothing else decodes here. They
++  // may load later too, so it is no failure if one doesn't.
++  ScopedAllowBlockingForMediaFoundation allow_io_to_load_library;
++  for (const wchar_t* decoder : {L"msmpeg2vdec.dll", L"msauddecmft.dll"}) {
++    if (!base::LoadSystemLibrary(decoder)) {
++      PLOG(ERROR) << "Could not load " << decoder;
++    }
++  }
++  return true;
+ }
+ 
+ }  // namespace media
+diff --git a/media/filters/win/media_foundation_audio_decoder.cc b/media/filters/win/media_foundation_audio_decoder.cc
+index ed9529f..1ed7164 100644
+--- a/media/filters/win/media_foundation_audio_decoder.cc
++++ b/media/filters/win/media_foundation_audio_decoder.cc
+@@ -26,6 +26,7 @@
+ #include "media/base/win/hresults.h"
+ #include "media/base/win/mf_helpers.h"
+ #include "media/base/win/mf_initializer.h"
++#include "media/formats/mpeg/adts_constants.h"
+ 
+ namespace media {
+ 
+@@ -57,12 +58,11 @@ bool CodecSupportsFormat(const AudioDecoderConfig& config,
+     return true;
+   }
+ 
+-  // Sometimes HE-AAC configurations may be off by a factor of two, so allow
+-  // such cases -- they'll reconfigure upon first decoded frame.
+-  if (config.codec() == AudioCodec::kAAC &&
+-      2 * config.channels() == format.nChannels &&
+-      2 * config.samples_per_second() ==
+-          static_cast<int>(format.nSamplesPerSec)) {
++  // HE-AAC configurations may be off by a factor of two in either, and where a
++  // stream could be HE-AAC the decoder first offers what that would give. It
++  // reconfigures upon the first decoded frame. The first format it offers has
++  // all channels.
++  if (config.codec() == AudioCodec::kAAC) {
+     return true;
+   }
+ 
+@@ -100,11 +100,13 @@ std::optional<MFT_REGISTER_TYPE_INFO> GetTypeInfo(
+ #endif
+ #if BUILDFLAG(USE_PROPRIETARY_CODECS)
+     case AudioCodec::kAAC:
++      // xHE-AAC needs a newer Windows. The others always work, and FFmpeg is
++      // built without its AAC decoder.
+       if (config.profile() == AudioCodecProfile::kXHE_AAC &&
+-          base::win::GetVersion() >= base::win::Version::WIN11_22H2) {
+-        return MFT_REGISTER_TYPE_INFO{MFMediaType_Audio, MFAudioFormat_AAC};
++          base::win::GetVersion() < base::win::Version::WIN11_22H2) {
++        return std::nullopt;
+       }
+-      [[fallthrough]];
++      return MFT_REGISTER_TYPE_INFO{MFMediaType_Audio, MFAudioFormat_AAC};
+ #endif
+ #if BUILDFLAG(ENABLE_PLATFORM_AC4_AUDIO)
+     case AudioCodec::kAC4:
+@@ -115,7 +117,25 @@ std::optional<MFT_REGISTER_TYPE_INFO> GetTypeInfo(
+   }
+ }
+ 
+-bool PopulateInputSample(IMFSample* sample, const DecoderBuffer& input) {
++// The size of the ADTS header in front of an AAC frame, or 0 without one. The
++// stream parsers put it there and FFmpegDemuxer doesn't; GetAacAudioType() says
++// that frames come alone.
++size_t GetAdtsHeaderSize(base::span<const uint8_t> data) {
++  if (data.size() < kADTSHeaderMinSize || data[0] != 0xff ||
++      (data[1] & 0xf6) != 0xf0) {
++    return 0;
++  }
++  const size_t frame_size =
++      ((data[3] & 0x03) << 11) | (data[4] << 3) | (data[5] >> 5);
++  // A header with a checksum is two bytes longer.
++  const size_t header_size = kADTSHeaderMinSize + ((data[1] & 0x01) ? 0 : 2);
++  return frame_size == data.size() && frame_size > header_size ? header_size
++                                                               : 0;
++}
++
++bool PopulateInputSample(IMFSample* sample,
++                         const DecoderBuffer& input,
++                         base::span<const uint8_t> data) {
+   Microsoft::WRL::ComPtr<IMFMediaBuffer> buffer;
+   HRESULT hr = sample->GetBufferByIndex(0, &buffer);
+   RETURN_ON_HR_FAILURE(hr, "Failed to get buffer from sample", false);
+@@ -131,11 +151,11 @@ bool PopulateInputSample(IMFSample* sample, const DecoderBuffer& input) {
+   auto destination = UNSAFE_BUFFERS(base::span(destination_ptr, max_length));
+ 
+   RETURN_ON_FAILURE(!current_length, "Input length is zero", false);
+-  RETURN_ON_FAILURE(input.size() <= max_length, "Input length is too long",
++  RETURN_ON_FAILURE(data.size() <= max_length, "Input length is too long",
+                     false);
+-  destination.copy_prefix_from(input);
++  destination.copy_prefix_from(data);
+ 
+-  hr = buffer->SetCurrentLength(input.size());
++  hr = buffer->SetCurrentLength(data.size());
+   RETURN_ON_HR_FAILURE(hr, "Failed to set buffer length", false);
+ 
+   hr = buffer->Unlock();
+@@ -269,7 +289,12 @@ void MediaFoundationAudioDecoder::Decode(scoped_refptr<DecoderBuffer> buffer,
+     return;
+   }
+ 
+-  if (!PopulateInputSample(sample.Get(), *buffer)) {
++  auto data = base::span(*buffer);
++  if (config_.codec() == AudioCodec::kAAC &&
++      config_.profile() != AudioCodecProfile::kXHE_AAC) {
++    data = data.subspan(GetAdtsHeaderSize(data));
++  }
++  if (!PopulateInputSample(sample.Get(), *buffer, data)) {
+     std::move(decode_cb_bound).Run(DecoderStatus::Codes::kFailed);
+     return;
+   }
+@@ -520,8 +545,9 @@ MediaFoundationAudioDecoder::PumpOutput(PumpState pump_state) {
+ 
+     DVLOG(1) << "New config: ch=" << channel_count_ << ", sr=" << sample_rate_
+              << " (" << config_.AsHumanReadableString() << ")";
+-    PumpOutput(PumpState::kStreamChange);
+-    return OutputStatus::kStreamChange;
++    // With its own outcome: when there is no output yet, Decode() has to keep
++    // the time and the padding of this buffer for the next one.
++    return PumpOutput(PumpState::kStreamChange);
+   }
+ 
+   RETURN_ON_HR_FAILURE(hr, "Failed to process output", OutputStatus::kFailed);
