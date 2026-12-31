@@ -232,7 +232,7 @@ static DWORD WINAPI Bare(void* path) {
   ComPtr<IMFMediaType> in; MFCreateMediaType(&in);
   in->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video); in->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264); MFSetAttributeSize(in.Get(), MF_MT_FRAME_SIZE, 640, 360);
   in->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_MixedInterlaceOrProgressive);
-  Picture v{}; printf("  input %08lx output %08lx\n", t->SetInputType(0, in.Get(), 0), VideoOutput(t.Get(), v));
+  Picture v{}; hr = t->SetInputType(0, in.Get(), 0); HRESULT out = VideoOutput(t.Get(), v); printf("  input %08lx output %08lx\n", hr, out);
   for (int round = 0; round < 3; ++round) {
     int got = 0; LONGLONG first = -99, last = -99;
     auto pump = [&] {
