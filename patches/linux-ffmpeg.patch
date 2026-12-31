@@ -1,0 +1,1271 @@
+diff --git a/content/app/content_main_runner_impl.cc b/content/app/content_main_runner_impl.cc
+index 65892b1..889d07e 100644
+--- a/content/app/content_main_runner_impl.cc
++++ b/content/app/content_main_runner_impl.cc
+@@ -108,6 +108,7 @@
+ #include "gin/thread_isolation.h"
+ #include "gin/v8_initializer.h"
+ #include "media/base/media.h"
++#include "media/base/system_ffmpeg.h"
+ #include "media/media_buildflags.h"
+ #include "mojo/core/embedder/embedder.h"
+ #include "mojo/public/cpp/bindings/self_owned_receiver.h"
+@@ -1126,6 +1127,13 @@ int ContentMainRunnerImpl::Initialize(ContentMainParams params) {
+       process_type == switches::kZygoteProcess) {
+     PreSandboxInit();
+   }
++  // Pages decode with the system's FFmpeg. Their processes are copies of the
++  // zygote with a sandbox, where there is one.
++  if (process_type == switches::kRendererProcess ||
++      (process_type == switches::kZygoteProcess &&
++       !command_line.HasSwitch(sandbox::policy::switches::kNoZygoteSandbox))) {
++    media::LoadSystemFFmpeg();
++  }
+ #elif BUILDFLAG(IS_IOS) && !BUILDFLAG(IS_IOS_TVOS)
+   ChildProcessEnterSandbox();
+ #endif
+diff --git a/media/base/BUILD.gn b/media/base/BUILD.gn
+index 64956f9..e1e0919 100644
+--- a/media/base/BUILD.gn
++++ b/media/base/BUILD.gn
+@@ -343,6 +343,8 @@ source_set("base") {
+     "supported_video_decoder_config.h",
+     "svc_scalability_mode.cc",
+     "svc_scalability_mode.h",
++    "system_ffmpeg.cc",
++    "system_ffmpeg.h",
+     "time_delta_interpolator.cc",
+     "time_delta_interpolator.h",
+     "time_source.h",
+diff --git a/media/base/supported_types.cc b/media/base/supported_types.cc
+index c68f663..efdf892 100644
+--- a/media/base/supported_types.cc
++++ b/media/base/supported_types.cc
+@@ -14,6 +14,7 @@
+ #include "media/base/media_client.h"
+ #include "media/base/media_switches.h"
+ #include "media/base/media_util.h"
++#include "media/base/system_ffmpeg.h"
+ #include "media/media_buildflags.h"
+ #include "media/mojo/buildflags.h"
+ #include "ui/gfx/hdr_metadata.h"
+@@ -322,7 +323,7 @@ bool IsDecoderAV2Supported(const VideoType& type) {
+ 
+ bool IsDecoderAACSupported(const AudioType& type) {
+   if (type.profile != AudioCodecProfile::kXHE_AAC) {
+-    return true;
++    return SystemFFmpegDecodes(SystemCodec::kAAC);
+   }
+ #if BUILDFLAG(ENABLE_MOJO_AUDIO_DECODER) && \
+     (BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN))
+@@ -474,7 +475,8 @@ bool IsDefaultDecoderSupportedVideoType(const VideoType& type) {
+     case VideoCodec::kTheora:
+       return IsDecoderBuiltInVideoCodec(type.codec);
+     case VideoCodec::kH264:
+-      return true;
++      // The system's FFmpeg takes all of it. Without one the hardware may take
++      // some.
+     case VideoCodec::kVP8:
+       return IsDecoderBuiltInVideoCodec(type.codec)
+                  ? true
+@@ -610,6 +612,9 @@ bool IsEncoderOptionalVideoType(const media::VideoType& type) {
+ }
+ 
+ bool IsDecoderBuiltInVideoCodec(VideoCodec codec) {
++  if (codec == VideoCodec::kH264 && SystemFFmpegDecodes(SystemCodec::kH264)) {
++    return true;
++  }
+ #if BUILDFLAG(ENABLE_FFMPEG_VIDEO_DECODERS) && BUILDFLAG(USE_PROPRIETARY_CODECS)
+   if (codec == VideoCodec::kH264) {
+     return true;
+diff --git a/media/base/system_ffmpeg.cc b/media/base/system_ffmpeg.cc
+new file mode 100644
+index 0000000..b64b124
+--- /dev/null
++++ b/media/base/system_ffmpeg.cc
+@@ -0,0 +1,485 @@
++// Not Chromium's own: added by the build that has the OS decode H.264 and AAC.
++
++#include "media/base/system_ffmpeg.h"
++
++#include <dlfcn.h>
++#include <errno.h>
++#include <string.h>
++#include <unistd.h>
++
++#include <limits>
++#include <string>
++#include <type_traits>
++#include <utility>
++
++#include "base/check.h"
++#include "base/compiler_specific.h"
++#include "base/memory/ptr_util.h"
++#include "base/numerics/safe_conversions.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "build/build_config.h"
++#include "media/base/limits.h"
++
++namespace media {
++
++namespace {
++
++// Where the fields of AVFrame are that moved between versions. A version of
++// libavcodec never moves a field, so they hold for all of its releases.
++// trials/linux of the repository with this patch prints them from the headers.
++struct Layout {
++  unsigned major;
++  // The first release of it with these fields.
++  unsigned minor;
++  size_t sample_aspect_ratio;
++  // color_primaries, color_trc and colorspace follow it.
++  size_t color_range;
++  size_t sample_rate;
++  size_t channel_mask;
++  size_t channels;
++};
++
++// FFmpeg 9 to 4, the newest first.
++constexpr Layout kLayouts[] = {
++    {63, 0, 124, 280, 180, 392, 388},  {62, 0, 124, 280, 180, 392, 388},
++    {61, 0, 128, 296, 192, 416, 412},  {60, 0, 128, 320, 208, 456, 452},
++    {59, 24, 128, 320, 208, 456, 452}, {58, 0, 128, 384, 272, 280, 444},
++};
++
++// And of the fields that never did.
++constexpr size_t kFrameData = 0;
++constexpr size_t kFrameLinesize = 64;
++constexpr size_t kFrameExtendedData = 96;
++constexpr size_t kFrameWidth = 104;
++constexpr size_t kFrameHeight = 108;
++constexpr size_t kFrameSamples = 112;
++constexpr size_t kFrameFormat = 116;
++constexpr size_t kFramePts = 136;
++constexpr size_t kPacketPts = 8;
++constexpr size_t kPacketData = 24;
++constexpr size_t kParametersType = 0;
++constexpr size_t kParametersId = 4;
++constexpr size_t kParametersExtraData = 16;
++constexpr size_t kParametersExtraDataSize = 24;
++
++// FFmpeg's own numbers.
++constexpr int kMediaTypeVideo = 0;
++constexpr int kMediaTypeAudio = 1;
++constexpr int kIdH264 = 27;
++constexpr int kIdAAC = 86018;
++constexpr int kSampleFormatFltp = 8;
++constexpr int kLogQuiet = -8;
++constexpr int64_t kThreadFrame = 1;
++constexpr int64_t kThreadSlice = 2;
++// AV_EF_EXPLODE: after a mistake in the stream it stops, and doesn't guess.
++constexpr int64_t kStopAtMistakes = 1 << 3;
++constexpr size_t kPadding = 64;
++// AVERROR_EOF
++constexpr int kEnd = -0x20464F45;
++
++// Where distributions put it. The first is RPM Fusion's, which has all decoders
++// and lies beside Fedora's own.
++constexpr const char* kFolders[] = {
++    "/usr/lib64/ffmpeg",
++    "/usr/lib64",
++#if defined(ARCH_CPU_ARM64)
++    "/usr/lib/aarch64-linux-gnu",
++#else
++    "/usr/lib/x86_64-linux-gnu",
++#endif
++    "/usr/lib",
++};
++
++struct Functions {
++  unsigned (*avcodec_version)();
++  const void* (*avcodec_find_decoder_by_name)(const char*);
++  void* (*avcodec_alloc_context3)(const void*);
++  int (*avcodec_open2)(void*, const void*, void**);
++  void (*avcodec_free_context)(void**);
++  int (*avcodec_send_packet)(void*, const void*);
++  int (*avcodec_receive_frame)(void*, void*);
++  void (*avcodec_flush_buffers)(void*);
++  void* (*avcodec_parameters_alloc)();
++  int (*avcodec_parameters_to_context)(void*, const void*);
++  void (*avcodec_parameters_free)(void**);
++  void* (*av_packet_alloc)();
++  int (*av_new_packet)(void*, int);
++  void (*av_packet_free)(void**);
++  void* (*av_frame_alloc)();
++  void (*av_frame_free)(void**);
++  void* (*av_mallocz)(size_t);
++  int (*av_opt_set_int)(void*, const char*, int64_t, int);
++  int (*av_get_pix_fmt)(const char*);
++  int (*av_get_cpu_flags)();
++  void (*av_log_set_level)(int);
++};
++
++struct Library {
++  Functions call;
++  RAW_PTR_EXCLUSION const Layout* layout;
++  RAW_PTR_EXCLUSION const void* h264;
++  RAW_PTR_EXCLUSION const void* aac;
++  // The numbers of the pictures' formats differ between versions.
++  std::array<std::pair<int, SystemFrame::Format>, 9> formats;
++};
++
++// Written once, before there is a second thread or a copy of the process.
++constinit Library g_library = {};
++
++const void* CodecOf(SystemCodec codec) {
++  return codec == SystemCodec::kH264 ? g_library.h264 : g_library.aac;
++}
++
++template <typename T>
++void Put(void* object, size_t offset, T value) {
++  // SAFETY: the callers give offsets of fields of `object`.
++  UNSAFE_BUFFERS(
++      memcpy(static_cast<uint8_t*>(object) + offset, &value, sizeof(T)));
++}
++
++DISABLE_CFI_DLSYM bool Set(void* context, const char* name, int64_t value) {
++  return g_library.call.av_opt_set_int(context, name, value, 0) >= 0;
++}
++
++// Nobody but root should be able to have us load something.
++bool CanBeChanged(const std::string& path) {
++  return access(path.c_str(), W_OK) == 0;
++}
++
++// Loads `path` and fills `library`. What it loaded stays when the library can't
++// be used: some libraries don't bear being unloaded.
++DISABLE_CFI_DLSYM bool Load(const std::string& path,
++                            const Layout& layout,
++                            Library& library) {
++  void* handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
++  if (!handle) {
++    return false;
++  }
++  bool all = true;
++  // Finds what is in libavutil too, which libavcodec needs.
++  auto find = [&](const char* name, auto& function) {
++    function = reinterpret_cast<std::remove_reference_t<decltype(function)>>(
++        dlsym(handle, name));
++    all = all && function;
++  };
++  Functions& call = library.call;
++  find("avcodec_version", call.avcodec_version);
++  find("avcodec_find_decoder_by_name", call.avcodec_find_decoder_by_name);
++  find("avcodec_alloc_context3", call.avcodec_alloc_context3);
++  find("avcodec_open2", call.avcodec_open2);
++  find("avcodec_free_context", call.avcodec_free_context);
++  find("avcodec_send_packet", call.avcodec_send_packet);
++  find("avcodec_receive_frame", call.avcodec_receive_frame);
++  find("avcodec_flush_buffers", call.avcodec_flush_buffers);
++  find("avcodec_parameters_alloc", call.avcodec_parameters_alloc);
++  find("avcodec_parameters_to_context", call.avcodec_parameters_to_context);
++  find("avcodec_parameters_free", call.avcodec_parameters_free);
++  find("av_packet_alloc", call.av_packet_alloc);
++  find("av_new_packet", call.av_new_packet);
++  find("av_packet_free", call.av_packet_free);
++  find("av_frame_alloc", call.av_frame_alloc);
++  find("av_frame_free", call.av_frame_free);
++  find("av_mallocz", call.av_mallocz);
++  find("av_opt_set_int", call.av_opt_set_int);
++  find("av_get_pix_fmt", call.av_get_pix_fmt);
++  find("av_get_cpu_flags", call.av_get_cpu_flags);
++  find("av_log_set_level", call.av_log_set_level);
++  if (!all) {
++    return false;
++  }
++  const unsigned version = call.avcodec_version();
++  if (version >> 16 != layout.major || ((version >> 8) & 0xff) < layout.minor) {
++    return false;
++  }
++  library.layout = &layout;
++  // By name: these are FFmpeg's own. Fedora and openSUSE leave the one for
++  // H.264 out, and what they have in its place doesn't take all videos.
++  library.h264 = call.avcodec_find_decoder_by_name("h264");
++  library.aac = call.avcodec_find_decoder_by_name("aac");
++  using enum SystemFrame::Format;
++  library.formats = {{
++      {call.av_get_pix_fmt("yuv420p"), kI420},
++      {call.av_get_pix_fmt("yuvj420p"), kI420},
++      {call.av_get_pix_fmt("yuv422p"), kI422},
++      {call.av_get_pix_fmt("yuvj422p"), kI422},
++      {call.av_get_pix_fmt("yuv444p"), kI444},
++      {call.av_get_pix_fmt("yuvj444p"), kI444},
++      {call.av_get_pix_fmt("yuv420p10le"), kYUV420P10},
++      {call.av_get_pix_fmt("yuv422p10le"), kYUV422P10},
++      {call.av_get_pix_fmt("yuv444p10le"), kYUV444P10},
++  }};
++  // It remembers them, and may need files for that which a page can't read.
++  call.av_get_cpu_flags();
++  call.av_log_set_level(kLogQuiet);
++  return library.h264 || library.aac;
++}
++
++}  // namespace
++
++void LoadSystemFFmpeg() {
++  CHECK(!g_library.layout);
++  for (const Layout& layout : kLayouts) {
++    for (const char* folder : kFolders) {
++      const std::string path = base::StrCat(
++          {folder, "/libavcodec.so.", base::NumberToString(layout.major)});
++      if (access(path.c_str(), R_OK) != 0 || CanBeChanged(folder) ||
++          CanBeChanged(path)) {
++        continue;
++      }
++      Library library = {};
++      if (!Load(path, layout, library)) {
++        continue;
++      }
++      // One with AAC alone is better than none, and one with both the best.
++      if (library.h264 || !g_library.layout) {
++        g_library = library;
++      }
++      if (library.h264 && library.aac) {
++        return;
++      }
++    }
++  }
++}
++
++bool SystemFFmpegDecodes(SystemCodec codec) {
++  return CodecOf(codec) != nullptr;
++}
++
++SystemFrame::SystemFrame(void* frame) : frame_(frame) {}
++
++DISABLE_CFI_DLSYM SystemFrame::~SystemFrame() {
++  g_library.call.av_frame_free(&frame_);
++}
++
++template <typename T>
++T SystemFrame::At(size_t offset) const {
++  T value;
++  // SAFETY: the offsets are those of an AVFrame's fields in the version that is
++  // loaded.
++  UNSAFE_BUFFERS(
++      memcpy(&value, static_cast<const uint8_t*>(frame_) + offset, sizeof(T)));
++  return value;
++}
++
++SystemFrame::Format SystemFrame::format() const {
++  const int format = At<int>(kFrameFormat);
++  // The numbers for sound are others than those for pictures.
++  if (width() == 0) {
++    return format == kSampleFormatFltp ? Format::kPlanarF32 : Format::kOther;
++  }
++  for (const auto& [number, is] : g_library.formats) {
++    if (number == format && number >= 0) {
++      return is;
++    }
++  }
++  return Format::kOther;
++}
++
++int64_t SystemFrame::pts() const {
++  return At<int64_t>(kFramePts);
++}
++
++int SystemFrame::width() const {
++  return At<int>(kFrameWidth);
++}
++
++int SystemFrame::height() const {
++  return At<int>(kFrameHeight);
++}
++
++int SystemFrame::stride(size_t plane) const {
++  CHECK_LT(plane, 3u);
++  return At<int>(kFrameLinesize + plane * sizeof(int));
++}
++
++base::span<const uint8_t> SystemFrame::plane(size_t plane,
++                                             int row_bytes,
++                                             int rows) const {
++  CHECK_LT(plane, 3u);
++  const auto* data =
++      At<const uint8_t*>(kFrameData + plane * sizeof(const uint8_t*));
++  const int bytes = stride(plane);
++  if (!data || row_bytes <= 0 || rows <= 0 || bytes < row_bytes) {
++    return {};
++  }
++  // SAFETY: FFmpeg gives each plane at least `rows` rows of `bytes` bytes.
++  return UNSAFE_BUFFERS(base::span(data, static_cast<size_t>(bytes) * rows));
++}
++
++int SystemFrame::range() const {
++  return At<int>(g_library.layout->color_range);
++}
++
++int SystemFrame::primaries() const {
++  return At<int>(g_library.layout->color_range + 4);
++}
++
++int SystemFrame::transfer() const {
++  return At<int>(g_library.layout->color_range + 8);
++}
++
++int SystemFrame::matrix() const {
++  return At<int>(g_library.layout->color_range + 12);
++}
++
++int SystemFrame::pixel_width() const {
++  return At<int>(g_library.layout->sample_aspect_ratio);
++}
++
++int SystemFrame::pixel_height() const {
++  return At<int>(g_library.layout->sample_aspect_ratio + 4);
++}
++
++int SystemFrame::samples() const {
++  return At<int>(kFrameSamples);
++}
++
++int SystemFrame::sample_rate() const {
++  return At<int>(g_library.layout->sample_rate);
++}
++
++int SystemFrame::channels() const {
++  return At<int>(g_library.layout->channels);
++}
++
++uint64_t SystemFrame::channel_mask() const {
++  return At<uint64_t>(g_library.layout->channel_mask);
++}
++
++base::span<const uint8_t> SystemFrame::channel(int channel) const {
++  CHECK_GE(channel, 0);
++  CHECK_LT(channel, channels());
++  const auto* const* all = At<const uint8_t* const*>(kFrameExtendedData);
++  // SAFETY: `extended_data` has a pointer for each channel of planar sound, to
++  // samples() floats. The callers check format() and samples().
++  const uint8_t* data = UNSAFE_BUFFERS(all[channel]);
++  CHECK(data);
++  return UNSAFE_BUFFERS(
++      base::span(data, base::checked_cast<size_t>(samples()) * sizeof(float)));
++}
++
++// static
++DISABLE_CFI_DLSYM std::unique_ptr<SystemDecoder> SystemDecoder::Create(
++    SystemCodec codec,
++    base::span<const uint8_t> extra_data,
++    int threads,
++    bool low_delay) {
++  const void* decoder = CodecOf(codec);
++  if (!decoder ||
++      extra_data.size() > std::numeric_limits<int>::max() - kPadding) {
++    return nullptr;
++  }
++  const Functions& call = g_library.call;
++  void* context = call.avcodec_alloc_context3(decoder);
++  if (!context) {
++    return nullptr;
++  }
++  // Frees `context` whatever comes.
++  auto result = base::WrapUnique(new SystemDecoder(context));
++
++  void* parameters = call.avcodec_parameters_alloc();
++  if (!parameters) {
++    return nullptr;
++  }
++  const bool is_video = codec == SystemCodec::kH264;
++  Put<int>(parameters, kParametersType,
++           is_video ? kMediaTypeVideo : kMediaTypeAudio);
++  Put<int>(parameters, kParametersId, is_video ? kIdH264 : kIdAAC);
++  bool ready = true;
++  if (!extra_data.empty()) {
++    void* copy = call.av_mallocz(extra_data.size() + kPadding);
++    ready = copy;
++    if (copy) {
++      // SAFETY: just allocated with more than this size. `parameters` owns it.
++      UNSAFE_BUFFERS(base::span(static_cast<uint8_t*>(copy), extra_data.size()))
++          .copy_from(extra_data);
++      Put<void*>(parameters, kParametersExtraData, copy);
++      Put<int>(parameters, kParametersExtraDataSize,
++               static_cast<int>(extra_data.size()));
++    }
++  }
++  ready = ready && call.avcodec_parameters_to_context(context, parameters) >= 0;
++  call.avcodec_parameters_free(&parameters);
++  if (!ready) {
++    return nullptr;
++  }
++
++  // As Chromium sets its own.
++  if (!Set(context, "err_detect", kStopAtMistakes) ||
++      !Set(context, "threads", threads) ||
++      !Set(context, "thread_type",
++           low_delay ? kThreadSlice : (kThreadSlice | kThreadFrame)) ||
++      !Set(context, "max_pixels", limits::kMaxCanvas)) {
++    return nullptr;
++  }
++  if (call.avcodec_open2(context, decoder, nullptr) < 0) {
++    return nullptr;
++  }
++  return result;
++}
++
++SystemDecoder::SystemDecoder(void* context) : context_(context) {}
++
++DISABLE_CFI_DLSYM SystemDecoder::~SystemDecoder() {
++  g_library.call.avcodec_free_context(&context_);
++}
++
++DISABLE_CFI_DLSYM bool SystemDecoder::Send(base::span<const uint8_t> data,
++                                           int64_t pts) {
++  // An empty packet would mean the end.
++  if (data.empty()) {
++    return true;
++  }
++  if (data.size() > std::numeric_limits<int>::max() - kPadding) {
++    return false;
++  }
++  const Functions& call = g_library.call;
++  void* packet = call.av_packet_alloc();
++  if (!packet) {
++    return false;
++  }
++  int sent = call.av_new_packet(packet, static_cast<int>(data.size()));
++  if (sent >= 0) {
++    uint8_t* copy;
++    // SAFETY: `kPacketData` is where an AVPacket has its data, which
++    // av_new_packet() just allocated with this size.
++    UNSAFE_BUFFERS(memcpy(&copy, static_cast<uint8_t*>(packet) + kPacketData,
++                          sizeof(copy)));
++    UNSAFE_BUFFERS(base::span(copy, data.size())).copy_from(data);
++    Put<int64_t>(packet, kPacketPts, pts);
++    sent = call.avcodec_send_packet(context_, packet);
++  }
++  call.av_packet_free(&packet);
++  return sent >= 0 || sent == kEnd;
++}
++
++DISABLE_CFI_DLSYM bool SystemDecoder::SendEnd() {
++  const int sent = g_library.call.avcodec_send_packet(context_, nullptr);
++  return sent >= 0 || sent == kEnd;
++}
++
++DISABLE_CFI_DLSYM SystemDecoder::Result SystemDecoder::Receive(
++    std::unique_ptr<SystemFrame>* frame) {
++  const Functions& call = g_library.call;
++  void* into = call.av_frame_alloc();
++  if (!into) {
++    return Result::kError;
++  }
++  auto received = std::make_unique<SystemFrame>(into);
++  const int result = call.avcodec_receive_frame(context_, into);
++  if (result == -EAGAIN || result == kEnd) {
++    return Result::kNoFrame;
++  }
++  if (result < 0) {
++    return Result::kError;
++  }
++  *frame = std::move(received);
++  return Result::kFrame;
++}
++
++DISABLE_CFI_DLSYM void SystemDecoder::Flush() {
++  g_library.call.avcodec_flush_buffers(context_);
++}
++
++}  // namespace media
+diff --git a/media/base/system_ffmpeg.h b/media/base/system_ffmpeg.h
+new file mode 100644
+index 0000000..a4e8dba
+--- /dev/null
++++ b/media/base/system_ffmpeg.h
+@@ -0,0 +1,119 @@
++// Not Chromium's own: added by the build that has the OS decode H.264 and AAC.
++
++#ifndef MEDIA_BASE_SYSTEM_FFMPEG_H_
++#define MEDIA_BASE_SYSTEM_FFMPEG_H_
++
++#include <stddef.h>
++#include <stdint.h>
++
++#include <array>
++#include <memory>
++
++#include "base/containers/span.h"
++#include "base/memory/raw_ptr_exclusion.h"
++#include "media/base/media_export.h"
++
++namespace media {
++
++// The FFmpeg that the system has. It is loaded while running, and only its
++// decoders for H.264 and AAC are used, never what else it can do.
++//
++// Its structures differ between versions. This never includes its headers, and
++// reads the few fields it needs from their places in the versions it knows
++// (`kLayouts` in the .cc file).
++enum class SystemCodec { kH264, kAAC };
++
++// Has to run before the sandbox closes, while the process has one thread, in
++// the zygote that the pages' processes are copied from.
++MEDIA_EXPORT void LoadSystemFFmpeg();
++
++// Whether this process has the decoder. Only the pages' processes do.
++MEDIA_EXPORT bool SystemFFmpegDecodes(SystemCodec codec);
++
++// What a decoder gives: a picture, or a piece of sound. What the spans show
++// lives as long as this. It may be deleted on any thread.
++class MEDIA_EXPORT SystemFrame {
++ public:
++  enum class Format {
++    kOther,
++    kI420,
++    kI422,
++    kI444,
++    kYUV420P10,
++    kYUV422P10,
++    kYUV444P10,
++    kPlanarF32,
++  };
++
++  explicit SystemFrame(void* frame);
++  SystemFrame(const SystemFrame&) = delete;
++  SystemFrame& operator=(const SystemFrame&) = delete;
++  ~SystemFrame();
++
++  Format format() const;
++  int64_t pts() const;
++
++  // Of a picture. `rows` is how many rows of the plane there are. An empty span
++  // means that the plane isn't as it should be.
++  int width() const;
++  int height() const;
++  int stride(size_t plane) const;
++  base::span<const uint8_t> plane(size_t plane, int row_bytes, int rows) const;
++  // Numbers as the H.264 standard has them.
++  int primaries() const;
++  int transfer() const;
++  int matrix() const;
++  // 1 is limited and 2 is full.
++  int range() const;
++  // The shape of a pixel, 0 by something where it isn't known.
++  int pixel_width() const;
++  int pixel_height() const;
++
++  // Of sound.
++  int samples() const;
++  int sample_rate() const;
++  int channels() const;
++  // Which loudspeakers: a bit for each, 0 where it isn't known.
++  uint64_t channel_mask() const;
++  base::span<const uint8_t> channel(int channel) const;
++
++ private:
++  template <typename T>
++  T At(size_t offset) const;
++
++  // An AVFrame, from the system's allocator.
++  RAW_PTR_EXCLUSION void* frame_;
++};
++
++class MEDIA_EXPORT SystemDecoder {
++ public:
++  enum class Result { kFrame, kNoFrame, kError };
++
++  // Null where the system has no such decoder, or it doesn't take this.
++  static std::unique_ptr<SystemDecoder> Create(
++      SystemCodec codec,
++      base::span<const uint8_t> extra_data,
++      int threads,
++      bool low_delay);
++
++  SystemDecoder(const SystemDecoder&) = delete;
++  SystemDecoder& operator=(const SystemDecoder&) = delete;
++  ~SystemDecoder();
++
++  // Copies `data`. All frames have to be received before the next one.
++  bool Send(base::span<const uint8_t> data, int64_t pts);
++  // After this it gives the frames it still has.
++  bool SendEnd();
++  Result Receive(std::unique_ptr<SystemFrame>* frame);
++  void Flush();
++
++ private:
++  explicit SystemDecoder(void* context);
++
++  // An AVCodecContext, from the system's allocator.
++  RAW_PTR_EXCLUSION void* context_;
++};
++
++}  // namespace media
++
++#endif  // MEDIA_BASE_SYSTEM_FFMPEG_H_
+diff --git a/media/filters/BUILD.gn b/media/filters/BUILD.gn
+index dd70020..ecef6d0 100644
+--- a/media/filters/BUILD.gn
++++ b/media/filters/BUILD.gn
+@@ -240,6 +240,8 @@ source_set("filters") {
+         "ffmpeg_aac_bitstream_converter.h",
+         "ffmpeg_h264_to_annex_b_bitstream_converter.cc",
+         "ffmpeg_h264_to_annex_b_bitstream_converter.h",
++        "system_ffmpeg_decoders.cc",
++        "system_ffmpeg_decoders.h",
+       ]
+ 
+       if (enable_platform_hevc) {
+diff --git a/media/filters/audio_file_reader.cc b/media/filters/audio_file_reader.cc
+index 629b7dc..3bce178 100644
+--- a/media/filters/audio_file_reader.cc
++++ b/media/filters/audio_file_reader.cc
+@@ -29,6 +29,7 @@
+ #include "media/ffmpeg/scoped_av_packet.h"
+ #include "media/filters/ffmpeg_audio_decoder.h"
+ #include "media/filters/opus_audio_decoder.h"
++#include "media/filters/system_ffmpeg_decoders.h"
+ #include "media/formats/mpeg/mpeg1_audio_stream_parser.h"
+ 
+ #if BUILDFLAG(ENABLE_SYMPHONIA)
+@@ -89,6 +90,11 @@ bool AudioFileReader::OpenDecoder() {
+         nullptr, OpusAudioDecoder::ExecutionMode::kSynchronous);
+   }
+ 
++  if (!decoder_ && config.codec() == AudioCodec::kAAC) {
++    decoder_ = std::make_unique<SystemFFmpegAudioDecoder>(
++        SystemFFmpegAudioDecoder::ExecutionMode::kSynchronous);
++  }
++
+   // By default, use the FFmpegAudioDecoder.
+   if (!decoder_) {
+     decoder_ = std::make_unique<FFmpegAudioDecoder>(
+diff --git a/media/filters/system_ffmpeg_decoders.cc b/media/filters/system_ffmpeg_decoders.cc
+new file mode 100644
+index 0000000..73a7dbe
+--- /dev/null
++++ b/media/filters/system_ffmpeg_decoders.cc
+@@ -0,0 +1,381 @@
++// Not Chromium's own: added by the build that has the OS decode H.264 and AAC.
++
++#include "media/filters/system_ffmpeg_decoders.h"
++
++#include <stdint.h>
++
++#include <utility>
++#include <vector>
++
++#include "base/containers/span.h"
++#include "base/functional/bind.h"
++#include "base/functional/callback_helpers.h"
++#include "base/task/bind_post_task.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/time/time.h"
++#include "media/base/audio_buffer.h"
++#include "media/base/audio_discard_helper.h"
++#include "media/base/channel_layout.h"
++#include "media/base/decoder_buffer.h"
++#include "media/base/limits.h"
++#include "media/base/system_ffmpeg.h"
++#include "media/base/timestamp_constants.h"
++#include "media/base/video_aspect_ratio.h"
++#include "media/base/video_color_space.h"
++#include "media/base/video_frame.h"
++#include "media/ffmpeg/ffmpeg_common.h"
++#include "ui/gfx/color_space.h"
++
++namespace media {
++
++namespace {
++
++// More than AAC has in a packet, by far.
++constexpr int kMaxSamples = 1 << 16;
++
++VideoPixelFormat ToPixelFormat(SystemFrame::Format format) {
++  switch (format) {
++    case SystemFrame::Format::kI420:
++      return PIXEL_FORMAT_I420;
++    case SystemFrame::Format::kI422:
++      return PIXEL_FORMAT_I422;
++    case SystemFrame::Format::kI444:
++      return PIXEL_FORMAT_I444;
++    case SystemFrame::Format::kYUV420P10:
++      return PIXEL_FORMAT_YUV420P10;
++    case SystemFrame::Format::kYUV422P10:
++      return PIXEL_FORMAT_YUV422P10;
++    case SystemFrame::Format::kYUV444P10:
++      return PIXEL_FORMAT_YUV444P10;
++    case SystemFrame::Format::kPlanarF32:
++    case SystemFrame::Format::kOther:
++      return PIXEL_FORMAT_UNKNOWN;
++  }
++}
++
++// As FFmpegVideoDecoder has it.
++gfx::ColorSpace ColorSpaceOf(const SystemFrame& frame,
++                             VideoPixelFormat format,
++                             const VideoDecoderConfig& config) {
++  constexpr int kUnspecified = 2;
++  constexpr int kLimited = 1;
++  constexpr int kFull = 2;
++  constexpr int kMatrixRGB = 0;
++  gfx::ColorSpace said;
++  if (frame.matrix() == kMatrixRGB &&
++      VideoPixelFormatToChromaSampling(format) != VideoChromaSampling::k444) {
++    said = gfx::ColorSpace::CreateREC709();
++  } else if (frame.primaries() != kUnspecified ||
++             frame.transfer() != kUnspecified ||
++             frame.matrix() != kUnspecified) {
++    said = VideoColorSpace(frame.primaries(), frame.transfer(), frame.matrix(),
++                           frame.range() != kLimited
++                               ? gfx::ColorSpace::RangeID::FULL
++                               : gfx::ColorSpace::RangeID::LIMITED)
++               .ToGfxColorSpace();
++  } else if (frame.range() == kFull) {
++    said = gfx::ColorSpace::CreateJpeg();
++  }
++  return said.IsValid() ? said : config.color_space_info().ToGfxColorSpace();
++}
++
++}  // namespace
++
++SystemFFmpegVideoDecoder::SystemFFmpegVideoDecoder() {
++  DETACH_FROM_SEQUENCE(sequence_checker_);
++}
++
++SystemFFmpegVideoDecoder::~SystemFFmpegVideoDecoder() {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++}
++
++VideoDecoderType SystemFFmpegVideoDecoder::GetDecoderType() const {
++  return VideoDecoderType::kFFmpeg;
++}
++
++void SystemFFmpegVideoDecoder::Initialize(const VideoDecoderConfig& config,
++                                          bool low_delay,
++                                          CdmContext* cdm_context,
++                                          InitCB init_cb,
++                                          const OutputCB& output_cb,
++                                          const WaitingCB& waiting_cb) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  InitCB done = base::BindPostTaskToCurrentDefault(std::move(init_cb));
++  decoder_.reset();
++  if (config.is_encrypted()) {
++    std::move(done).Run(DecoderStatus::Codes::kUnsupportedEncryptionMode);
++    return;
++  }
++  if (config.codec() != VideoCodec::kH264) {
++    std::move(done).Run(DecoderStatus::Codes::kUnsupportedCodec);
++    return;
++  }
++  // FFmpegVideoDecoder's number: three for 1080p, and more for more pixels.
++  const int threads = GetRecommendedThreadCount(
++      config.coded_size().GetCheckedArea().ValueOrDefault(0) /
++      (1920 * 1080 / 3));
++  decoder_ = SystemDecoder::Create(SystemCodec::kH264, config.extra_data(),
++                                   threads, low_delay);
++  if (!decoder_) {
++    std::move(done).Run(DecoderStatus::Codes::kUnsupportedConfig);
++    return;
++  }
++  config_ = config;
++  output_cb_ = output_cb;
++  failed_ = ended_ = false;
++  std::move(done).Run(DecoderStatus::Codes::kOk);
++}
++
++void SystemFFmpegVideoDecoder::Decode(scoped_refptr<DecoderBuffer> buffer,
++                                      DecodeCB decode_cb) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  CHECK(decoder_);
++  DecodeCB done = base::BindPostTaskToCurrentDefault(std::move(decode_cb));
++  if (!failed_ && !ended_) {
++    failed_ = !DecodeNow(*buffer);
++    ended_ = buffer->end_of_stream();
++  }
++  std::move(done).Run(failed_ ? DecoderStatus::Codes::kFailed
++                              : DecoderStatus::Codes::kOk);
++}
++
++void SystemFFmpegVideoDecoder::Reset(base::OnceClosure closure) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  decoder_->Flush();
++  failed_ = ended_ = false;
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE,
++                                                           std::move(closure));
++}
++
++bool SystemFFmpegVideoDecoder::DecodeNow(const DecoderBuffer& buffer) {
++  if (!buffer.end_of_stream() && buffer.is_encrypted()) {
++    return false;
++  }
++  if (!(buffer.end_of_stream()
++            ? decoder_->SendEnd()
++            : decoder_->Send(base::span(buffer),
++                             buffer.timestamp().InMicroseconds()))) {
++    return false;
++  }
++  while (true) {
++    std::unique_ptr<SystemFrame> frame;
++    switch (decoder_->Receive(&frame)) {
++      case SystemDecoder::Result::kNoFrame:
++        return true;
++      case SystemDecoder::Result::kError:
++        return false;
++      case SystemDecoder::Result::kFrame:
++        if (!Give(std::move(frame))) {
++          return false;
++        }
++    }
++  }
++}
++
++bool SystemFFmpegVideoDecoder::Give(std::unique_ptr<SystemFrame> frame) {
++  const VideoPixelFormat format = ToPixelFormat(frame->format());
++  const gfx::Size size(frame->width(), frame->height());
++  // H.264 crops by whole samples of color, so the size fits the format.
++  if (format == PIXEL_FORMAT_UNKNOWN || size.IsEmpty() ||
++      size.width() > limits::kMaxDimension ||
++      size.height() > limits::kMaxDimension ||
++      VideoFrame::DetermineAlignedSize(format, size) != size) {
++    return false;
++  }
++  VideoAspectRatio aspect_ratio = config_.aspect_ratio();
++  if (!aspect_ratio.IsValid() && frame->pixel_width() > 0 &&
++      frame->pixel_height() > 0) {
++    aspect_ratio =
++        VideoAspectRatio::PAR(frame->pixel_width(), frame->pixel_height());
++  }
++  auto plane = [&](size_t i) {
++    const int rows = VideoFrame::Rows(i, format, size.height());
++    base::span<const uint8_t> data =
++        frame->plane(i, VideoFrame::RowBytes(i, format, size.width()), rows);
++    return data;
++  };
++  const auto y = plane(0);
++  const auto u = plane(1);
++  const auto v = plane(2);
++  if (y.empty() || u.empty() || v.empty()) {
++    return false;
++  }
++  const gfx::Rect visible(size);
++  auto picture = VideoFrame::WrapExternalYuvData(
++      format, size, visible, aspect_ratio.GetNaturalSize(visible),
++      frame->stride(0), frame->stride(1), frame->stride(2), y, u, v,
++      base::Microseconds(frame->pts()));
++  if (!picture) {
++    return false;
++  }
++  picture->set_color_space(ColorSpaceOf(*frame, format, config_));
++  picture->set_hdr_metadata(config_.hdr_metadata());
++  picture->metadata().power_efficient = false;
++  // FFmpeg's buffer lives as long as the picture that shows it.
++  picture->AddDestructionObserver(
++      base::DoNothingWithBoundArgs(std::move(frame)));
++  output_cb_.Run(std::move(picture));
++  return true;
++}
++
++SystemFFmpegAudioDecoder::SystemFFmpegAudioDecoder(ExecutionMode mode)
++    : mode_(mode), pool_(base::MakeRefCounted<AudioBufferMemoryPool>()) {
++  DETACH_FROM_SEQUENCE(sequence_checker_);
++}
++
++SystemFFmpegAudioDecoder::~SystemFFmpegAudioDecoder() {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++}
++
++AudioDecoderType SystemFFmpegAudioDecoder::GetDecoderType() const {
++  return AudioDecoderType::kFFmpeg;
++}
++
++void SystemFFmpegAudioDecoder::Initialize(const AudioDecoderConfig& config,
++                                          CdmContext* cdm_context,
++                                          InitCB init_cb,
++                                          const OutputCB& output_cb,
++                                          const WaitingCB& waiting_cb) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  const bool later = mode_ == ExecutionMode::kAsynchronous;
++  InitCB done = later ? base::BindPostTaskToCurrentDefault(std::move(init_cb))
++                      : std::move(init_cb);
++  decoder_.reset();
++  if (config.is_encrypted()) {
++    std::move(done).Run(DecoderStatus::Codes::kUnsupportedEncryptionMode);
++    return;
++  }
++  if (config.codec() != AudioCodec::kAAC) {
++    std::move(done).Run(DecoderStatus::Codes::kUnsupportedCodec);
++    return;
++  }
++  if (config.profile() == AudioCodecProfile::kXHE_AAC) {
++    std::move(done).Run(DecoderStatus::Codes::kUnsupportedProfile);
++    return;
++  }
++  decoder_ = SystemDecoder::Create(SystemCodec::kAAC, config.extra_data(),
++                                   /*threads=*/1, /*low_delay=*/false);
++  if (!decoder_) {
++    std::move(done).Run(DecoderStatus::Codes::kUnsupportedConfig);
++    return;
++  }
++  config_ = config;
++  output_cb_ =
++      later ? base::BindPostTaskToCurrentDefault(output_cb) : output_cb;
++  failed_ = ended_ = false;
++  StartAt(config.samples_per_second());
++  std::move(done).Run(DecoderStatus::Codes::kOk);
++}
++
++void SystemFFmpegAudioDecoder::Decode(scoped_refptr<DecoderBuffer> buffer,
++                                      DecodeCB decode_cb) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  CHECK(decoder_);
++  DecodeCB done = mode_ == ExecutionMode::kAsynchronous
++                      ? base::BindPostTaskToCurrentDefault(std::move(decode_cb))
++                      : std::move(decode_cb);
++  if (!failed_ && !ended_) {
++    failed_ = !DecodeNow(*buffer);
++    ended_ = buffer->end_of_stream();
++  }
++  std::move(done).Run(failed_ ? DecoderStatus::Codes::kFailed
++                              : DecoderStatus::Codes::kOk);
++}
++
++void SystemFFmpegAudioDecoder::Reset(base::OnceClosure closure) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  decoder_->Flush();
++  failed_ = ended_ = false;
++  StartAt(config_.samples_per_second());
++  if (mode_ == ExecutionMode::kAsynchronous) {
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE, std::move(closure));
++  } else {
++    std::move(closure).Run();
++  }
++}
++
++void SystemFFmpegAudioDecoder::StartAt(int sample_rate) {
++  sample_rate_ = sample_rate;
++  discard_helper_ = std::make_unique<AudioDiscardHelper>(
++      sample_rate, config_.codec_delay(), /*delayed_discard=*/false);
++  discard_helper_->Reset(config_.codec_delay());
++}
++
++bool SystemFFmpegAudioDecoder::DecodeNow(const DecoderBuffer& buffer) {
++  if (!buffer.end_of_stream() &&
++      (buffer.is_encrypted() || buffer.timestamp() == kNoTimestamp)) {
++    return false;
++  }
++  if (!(buffer.end_of_stream() ? decoder_->SendEnd()
++                               : decoder_->Send(base::span(buffer), 0))) {
++    return false;
++  }
++  bool gave = false;
++  while (true) {
++    std::unique_ptr<SystemFrame> frame;
++    const SystemDecoder::Result result = decoder_->Receive(&frame);
++    if (result == SystemDecoder::Result::kFrame) {
++      // At the end nothing is left in it: AAC gives a frame for each packet.
++      if (buffer.end_of_stream()) {
++        continue;
++      }
++      if (!Give(buffer, *frame)) {
++        return false;
++      }
++      gave = true;
++      continue;
++    }
++    // A packet that can't be decoded is left out, as Chromium does with sound.
++    break;
++  }
++  if (!gave && !buffer.end_of_stream()) {
++    discard_helper_->ProcessBuffers(
++        AudioDiscardHelper::TimeInfo::FromBuffer(buffer), nullptr);
++  }
++  return true;
++}
++
++bool SystemFFmpegAudioDecoder::Give(const DecoderBuffer& buffer,
++                                    const SystemFrame& frame) {
++  const int channels = frame.channels();
++  const int samples = frame.samples();
++  const int sample_rate = frame.sample_rate();
++  if (frame.format() != SystemFrame::Format::kPlanarF32 || channels <= 0 ||
++      channels > limits::kMaxChannels || samples <= 0 ||
++      samples > kMaxSamples || sample_rate < limits::kMinSampleRate ||
++      sample_rate > limits::kMaxSampleRate) {
++    return false;
++  }
++  // The same numbers as in the FFmpeg that is built in.
++  AVChannelLayout said = {};
++  said.order = AV_CHANNEL_ORDER_NATIVE;
++  said.nb_channels = channels;
++  said.u.mask = frame.channel_mask();
++  ChannelLayout layout = ChannelLayoutToChromeChannelLayout(said);
++  if (ChannelLayoutToChannelCount(layout) != channels) {
++    layout = GuessChannelLayout(channels);
++  }
++  if (layout == CHANNEL_LAYOUT_UNSUPPORTED) {
++    return false;
++  }
++  // HE-AAC may be told only by the stream itself: then the rate is another one
++  // than the file says.
++  if (sample_rate != sample_rate_) {
++    StartAt(sample_rate);
++  }
++  std::vector<base::span<const uint8_t>> data;
++  for (int i = 0; i < channels; ++i) {
++    data.push_back(frame.channel(i));
++  }
++  auto sound =
++      AudioBuffer::CopyFrom(kSampleFormatPlanarF32, layout, channels,
++                            sample_rate, samples, data, kNoTimestamp, pool_);
++  if (discard_helper_->ProcessBuffers(
++          AudioDiscardHelper::TimeInfo::FromBuffer(buffer), sound.get())) {
++    output_cb_.Run(std::move(sound));
++  }
++  return true;
++}
++
++}  // namespace media
+diff --git a/media/filters/system_ffmpeg_decoders.h b/media/filters/system_ffmpeg_decoders.h
+new file mode 100644
+index 0000000..aa67c20
+--- /dev/null
++++ b/media/filters/system_ffmpeg_decoders.h
+@@ -0,0 +1,103 @@
++// Not Chromium's own: added by the build that has the OS decode H.264 and AAC.
++
++#ifndef MEDIA_FILTERS_SYSTEM_FFMPEG_DECODERS_H_
++#define MEDIA_FILTERS_SYSTEM_FFMPEG_DECODERS_H_
++
++#include <memory>
++
++#include "base/memory/scoped_refptr.h"
++#include "base/sequence_checker.h"
++#include "media/base/audio_decoder.h"
++#include "media/base/audio_decoder_config.h"
++#include "media/base/media_export.h"
++#include "media/base/video_decoder.h"
++#include "media/base/video_decoder_config.h"
++
++namespace media {
++
++class AudioBufferMemoryPool;
++class AudioDiscardHelper;
++class SystemDecoder;
++class SystemFrame;
++
++// Decode with the system's FFmpeg, in the page's process, as FFmpegVideoDecoder
++// and FFmpegAudioDecoder do with the one that is built in. They take the same
++// data: as MP4 has it, with what the header says beside it, or on its own.
++
++class MEDIA_EXPORT SystemFFmpegVideoDecoder final : public VideoDecoder {
++ public:
++  SystemFFmpegVideoDecoder();
++  SystemFFmpegVideoDecoder(const SystemFFmpegVideoDecoder&) = delete;
++  SystemFFmpegVideoDecoder& operator=(const SystemFFmpegVideoDecoder&) = delete;
++  ~SystemFFmpegVideoDecoder() override;
++
++  // VideoDecoder:
++  VideoDecoderType GetDecoderType() const override;
++  void Initialize(const VideoDecoderConfig& config,
++                  bool low_delay,
++                  CdmContext* cdm_context,
++                  InitCB init_cb,
++                  const OutputCB& output_cb,
++                  const WaitingCB& waiting_cb) override;
++  void Decode(scoped_refptr<DecoderBuffer> buffer, DecodeCB decode_cb) override;
++  void Reset(base::OnceClosure closure) override;
++
++ private:
++  bool DecodeNow(const DecoderBuffer& buffer);
++  bool Give(std::unique_ptr<SystemFrame> frame);
++
++  std::unique_ptr<SystemDecoder> decoder_;
++  VideoDecoderConfig config_;
++  OutputCB output_cb_;
++  // After an error, until Reset().
++  bool failed_ = false;
++  // After the end, until Reset().
++  bool ended_ = false;
++
++  SEQUENCE_CHECKER(sequence_checker_);
++};
++
++class MEDIA_EXPORT SystemFFmpegAudioDecoder final : public AudioDecoder {
++ public:
++  // `kSynchronous` calls back before a method returns, as
++  // FFmpegAudioDecoder's does.
++  enum class ExecutionMode { kAsynchronous, kSynchronous };
++
++  explicit SystemFFmpegAudioDecoder(
++      ExecutionMode mode = ExecutionMode::kAsynchronous);
++  SystemFFmpegAudioDecoder(const SystemFFmpegAudioDecoder&) = delete;
++  SystemFFmpegAudioDecoder& operator=(const SystemFFmpegAudioDecoder&) = delete;
++  ~SystemFFmpegAudioDecoder() override;
++
++  // AudioDecoder:
++  AudioDecoderType GetDecoderType() const override;
++  void Initialize(const AudioDecoderConfig& config,
++                  CdmContext* cdm_context,
++                  InitCB init_cb,
++                  const OutputCB& output_cb,
++                  const WaitingCB& waiting_cb) override;
++  void Decode(scoped_refptr<DecoderBuffer> buffer, DecodeCB decode_cb) override;
++  void Reset(base::OnceClosure closure) override;
++
++ private:
++  bool DecodeNow(const DecoderBuffer& buffer);
++  bool Give(const DecoderBuffer& buffer, const SystemFrame& frame);
++  void StartAt(int sample_rate);
++
++  const ExecutionMode mode_;
++  std::unique_ptr<SystemDecoder> decoder_;
++  AudioDecoderConfig config_;
++  OutputCB output_cb_;
++  scoped_refptr<AudioBufferMemoryPool> pool_;
++  // Gives the sound its times, and takes off what the file says to.
++  std::unique_ptr<AudioDiscardHelper> discard_helper_;
++  int sample_rate_ = 0;
++  bool failed_ = false;
++  bool ended_ = false;
++
++  SEQUENCE_CHECKER(sequence_checker_);
++};
++
++}  // namespace media
++
++#endif  // MEDIA_FILTERS_SYSTEM_FFMPEG_DECODERS_H_
+diff --git a/media/renderers/default_decoder_factory.cc b/media/renderers/default_decoder_factory.cc
+index 77c4e0c..0498dda 100644
+--- a/media/renderers/default_decoder_factory.cc
++++ b/media/renderers/default_decoder_factory.cc
+@@ -14,6 +14,7 @@
+ #include "media/base/decoder_factory.h"
+ #include "media/base/media_log.h"
+ #include "media/base/media_switches.h"
++#include "media/base/system_ffmpeg.h"
+ #include "media/media_buildflags.h"
+ #include "media/video/gpu_video_accelerator_factories.h"
+ 
+@@ -31,6 +32,7 @@
+ #endif
+ 
+ #include "media/filters/opus_audio_decoder.h"
++#include "media/filters/system_ffmpeg_decoders.h"
+ 
+ #if BUILDFLAG(ENABLE_FFMPEG)
+ #include "media/filters/ffmpeg_audio_decoder.h"
+@@ -100,6 +102,10 @@ void DefaultDecoderFactory::CreateAudioDecoders(
+ 
+   audio_decoders->push_back(std::make_unique<OpusAudioDecoder>(task_runner));
+ 
++  if (SystemFFmpegDecodes(SystemCodec::kAAC)) {
++    audio_decoders->push_back(std::make_unique<SystemFFmpegAudioDecoder>());
++  }
++
+ #if BUILDFLAG(ENABLE_FFMPEG)
+   audio_decoders->push_back(
+       std::make_unique<FFmpegAudioDecoder>(task_runner, media_log));
+@@ -158,6 +164,10 @@ void DefaultDecoderFactory::CreateVideoDecoders(
+   }
+ #endif
+ 
++  if (SystemFFmpegDecodes(SystemCodec::kH264)) {
++    video_decoders->push_back(std::make_unique<SystemFFmpegVideoDecoder>());
++  }
++
+ #if BUILDFLAG(ENABLE_FFMPEG_VIDEO_DECODERS)
+   video_decoders->push_back(
+       std::make_unique<FFmpegVideoDecoder>(media_log->Clone()));

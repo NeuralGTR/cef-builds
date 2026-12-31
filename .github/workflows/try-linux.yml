@@ -2,7 +2,7 @@ name: Try Linux' decoders
 
 # What the FFmpeg of Linux systems does with H.264 and AAC, without Chromium (trials/linux).
 on:
-  push: { branches: [try-linux-decoders], paths: ["trials/linux/**", ".github/workflows/try-linux.yml"] }
+  push: { branches: [try-linux-decoders], paths: ["trials/linux/**", patches/linux-ffmpeg.patch, ".github/workflows/try-linux.yml"] }
 
 permissions:
   contents: read
@@ -15,8 +15,9 @@ jobs:
       matrix:
         on: [ubuntu-24.04]
         how: [""]
-        image: ["ubuntu:22.04", "debian:12", "ubuntu:24.04", "debian:13", "ubuntu:26.04", "archlinux:latest", "fedora:latest"]
+        image: ["ubuntu:22.04", "debian:12", "ubuntu:24.04", "debian:13", "ubuntu:26.04", "archlinux:latest"]
         include:
+          - { on: ubuntu-24.04, gives: sound, image: "fedora:latest" }
           - { on: ubuntu-24.04, how: full, image: "fedora:latest" }
           - { on: ubuntu-24.04, how: beside, image: "fedora:latest" }
           - { on: ubuntu-24.04, how: full, image: "opensuse/tumbleweed:latest" }
@@ -28,4 +29,4 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with: { persist-credentials: false }
-      - run: docker run --rm -v "$PWD/trials:/trials:ro" ${{ matrix.image }} sh /trials/linux/run.sh ${{ matrix.how }}
+      - run: docker run --rm -v "$PWD/trials:/trials:ro" -v "$PWD/patches:/patches:ro" ${{ matrix.image }} sh /trials/linux/run.sh "${{ matrix.how }}" ${{ matrix.gives || 'both' }}
