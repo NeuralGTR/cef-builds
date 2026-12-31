@@ -1,0 +1,29 @@
+name: Try Linux' decoders
+
+# What the FFmpeg of Linux systems does with H.264 and AAC, without Chromium (trials/linux).
+on:
+  push: { branches: [try-linux-decoders], paths: ["trials/linux/**", ".github/workflows/try-linux.yml"] }
+
+permissions:
+  contents: read
+
+jobs:
+  try:
+    name: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["ubuntu:22.04", "ubuntu:24.04", "ubuntu:26.04", "debian:12", "debian:13", "fedora:latest", "archlinux:latest", "opensuse/tumbleweed:latest"]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false }
+      - run: |
+          docker run --rm -v "$PWD/trials:/trials:ro" ${{ matrix.image }} sh -c '
+            if command -v apt-get; then export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y -qq gcc libc6-dev libavcodec-dev
+            elif command -v dnf; then dnf install -y -q gcc ffmpeg-free-devel || dnf install -y -q gcc libavcodec-free-devel
+            elif command -v pacman; then pacman -Syu --noconfirm --needed gcc ffmpeg
+            else zypper -n in -l gcc "pkgconfig(libavcodec)"; fi > /tmp/log 2>&1 || tail -30 /tmp/log
+            I=$(find /usr/include -type d -name libavcodec | head -1)
+            gcc -std=gnu2x -w -O1 -I "$(dirname "$I")" /trials/linux/try.c -o /tmp/try -ldl && /tmp/try /trials/windows/data'
