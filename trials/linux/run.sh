@@ -4,7 +4,7 @@
 set -e
 if command -v apt-get; then export DEBIAN_FRONTEND=noninteractive; apt-get update -qq; apt-get install -y -qq g++ libssl-dev git libavcodec-dev
 elif command -v dnf; then
-  dnf install -y -q gcc-c++ openssl-devel git findutils ffmpeg-free-devel
+  dnf install -y -q gcc-c++ openssl-devel git findutils util-linux ffmpeg-free-devel
   if [ -n "$1" ]; then dnf install -y -q "https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm"; fi
   if [ "$1" = full ]; then dnf install -y -q ffmpeg-devel --allowerasing; fi
   if [ "$1" = beside ]; then dnf install -y -q libavcodec-freeworld; fi

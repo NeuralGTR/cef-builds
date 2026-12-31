@@ -33,11 +33,15 @@ A job on GitHub's machines may run for six hours, and Chromium takes longer. So 
 2. Each part compiles until 295 minutes after its start (270 on Windows), packs the whole tree and hands it to the next one.
 3. The part that finishes checks the decoders again and makes the archive, with its SHA-256 and settings, as the artifact `cef-<system>`.
 
-On a Mac and on Windows the system decodes H.264 and AAC, and no decoder for them is built in. Chromium by itself has the system decode H.264 only
+The system decodes H.264 and AAC, and no decoder for them is built in. Chromium by itself has the system decode H.264 only
 where its hardware can, and of AAC only one rare kind. Our changes for that are in `patches/`; the first part makes them to Chromium's sources and compiles them before all else.
 On Windows, `win-h264.patch` adds a decoder that uses Windows' own software one, for videos that the graphics card doesn't take and for computers without one.
 It takes no video smaller than 64x64, and Windows has no AAC with 7.1 channels. `trials/windows` shows what Windows' decoders do with small streams, without Chromium
 (`try-windows.yml`). Windows N has no decoders without Microsoft's Media Feature Pack, and plays neither format until that is installed.
+On Linux, `linux-ffmpeg.patch` loads the FFmpeg that the system has (4.4 to 9.1) before the sandbox of the pages closes, and decodes with it in the page's own process.
+It takes it only from the system's folders and only where the user can't change it, and calls nothing but FFmpeg's own decoders for the two formats. Fedora and openSUSE
+leave the one for H.264 out: there RPM Fusion's `libavcodec-freeworld` or Packman's FFmpeg adds it. Without FFmpeg neither format plays, unless the graphics card decodes the video.
+`trials/linux` tries that part of the patch with the FFmpeg of eight systems, without Chromium (`try-linux.yml`). A new version of FFmpeg needs a line in `kLayouts`.
 
 A part that fails keeps its tree for five days. After a repair, start **Build** for the same system with that run's number and the part's
 number, and it goes on from there. For a machine that was lost, "Re-run failed jobs" is enough.
@@ -53,7 +57,7 @@ The same page names the Windows SDK (`WINDOWS_SDK`). GitHub's machines don't hav
 
 ## Patents
 
-H.264, AAC and HEVC are covered by patents in some countries. On a Mac and on Windows the system decodes H.264 and AAC; on Linux Chromium's FFmpeg does, which is in these files. For HEVC no decoder is:
+H.264, AAC and HEVC are covered by patents in some countries. The system decodes H.264 and AAC, and no decoder for them is in these files. For HEVC none is either:
 the settings let Chromium use the one of macOS, of Windows or of the graphics card's driver on Linux, where there is one. These files come without a patent licence; whoever distributes them
 has to find out whether one is needed.
 

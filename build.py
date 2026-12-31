@@ -78,24 +78,22 @@ WINDOWS_SDK_SETUP = (
 )
 WINDOWS_SDK_PARTS = ["DesktopCPPx86", "DesktopCPPx64", "DesktopCPParm64", "WindowsDesktopDebuggers"]
 
-# Where the system decodes H.264 and AAC, no decoder for them is built in. Chromium has the system decode H.264 where its hardware can;
-# with these patches it does so for all H.264 and AAC.
+# The system decodes H.264 and AAC, and no decoder for them is built in. Chromium has the system decode H.264 where its hardware can;
+# with these patches it does so for all H.264 and AAC. On Linux the system's own FFmpeg does, where there is one.
 PATCHES = {
     "darwin": ["settings.patch", "demux-aac.patch", "mac-aac.patch", "mac-h264.patch", "decode-files.patch"],
     "win32": ["settings.patch", "demux-aac.patch", "win-aac.patch", "win-h264.patch", "decode-files.patch"],
-}.get(SYSTEM.host, [])
-SYSTEM_DECODES = bool(PATCHES)
+    "linux": ["settings.patch", "demux-aac.patch", "linux-ffmpeg.patch"],
+}[SYSTEM.host]
 
 ARGS = {
     "is_official_build": "true",
     # The formats themselves, whoever decodes them.
     "proprietary_codecs": "true",
-    # FFmpeg reads MP4 files either way. OpenH264 is what Chromium makes H.264 with, and calls between browsers read it with FFmpeg.
-    **(
-        {"ffmpeg_branding": "Chromium", "enable_ffmpeg_video_decoders": "false", "media_use_openh264": "false"}
-        if SYSTEM_DECODES
-        else {"ffmpeg_branding": "Chrome"}
-    ),
+    # FFmpeg reads MP4 files all the same. OpenH264 is what Chromium makes H.264 with, and calls between browsers read it with FFmpeg.
+    "ffmpeg_branding": "Chromium",
+    "enable_ffmpeg_video_decoders": "false",
+    "media_use_openh264": "false",
     "symbol_level": "0",
     "treat_warnings_as_errors": "false",
     # Built against Debian's old libraries, so that it runs on older systems too, and for another processor at all.
@@ -292,8 +290,8 @@ def fetch():
     if "libavformat/mov.c" not in planned:
         sys.exit("The build files leave out what reads MP4 files, or they are elsewhere now")
     for source in DECODERS:
-        if (source in planned) == SYSTEM_DECODES:
-            sys.exit(f"{source} is {'in' if SYSTEM_DECODES else 'not in'} the build files")
+        if source in planned:
+            sys.exit(f"{source} is in the build files")
     drop_unused()
     space()
 
@@ -370,7 +368,7 @@ def compile_tree():
     os.environ["DEPOT_TOOLS_UPDATE"] = "0"
     until = time.monotonic() + left
     # Our own changes first: a mistake in them shows within the hour, and not after most of a day.
-    state = compile_until([NINJA, "-C", OUT, *patched()], left) if PATCHES else "finished"
+    state = compile_until([NINJA, "-C", OUT, *patched()], left)
     if state == "finished":
         state = compile_until([NINJA, "-C", OUT, *TARGETS], until - time.monotonic())
     space()
@@ -398,20 +396,17 @@ def said_in(path, words):
 
 
 def check():
-    """Whether the decoders are where they belong: in the library, or not in it."""
+    """That no decoder for H.264 or AAC is in the library."""
     built = {p.name for p in (OUT / "obj/third_party/ffmpeg").rglob("*.obj" if WINDOWS else "*.o")}
     ending = "obj" if WINDOWS else "o"
     if f"mov.{ending}" not in built:
         sys.exit("What reads MP4 files wasn't compiled")
     for source in DECODERS:
-        there = f"{Path(source).stem}.{ending}" in built
-        print(f"{'In' if there else 'Not in'} the build: {source}")
-        if there == SYSTEM_DECODES:
-            sys.exit("That is wrong")
-    said = said_in(library(), DECODERS_SAY)
-    print(f"In the library: {said}")
-    if said != ([] if SYSTEM_DECODES else DECODERS_SAY):
-        sys.exit("That is wrong")
+        if f"{Path(source).stem}.{ending}" in built:
+            sys.exit(f"{source} was compiled")
+    if said := said_in(library(), DECODERS_SAY):
+        sys.exit(f"A decoder is in the library, which says {said}")
+    print("No decoder for H.264 or AAC is in the library")
 
 
 def digest(path):

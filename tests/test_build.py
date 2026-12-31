@@ -47,8 +47,8 @@ class Build(unittest.TestCase):
             0,
         )
 
-    def test_where_the_system_decodes_no_decoder_is_built_in(self):
-        """A build has either FFmpeg's decoders or the changes that make them needless, never both and never neither."""
+    def test_the_system_decodes_and_no_decoder_is_built_in(self):
+        """Each build has the changes that make FFmpeg's decoders needless, and not those decoders."""
         look = "import build; print(build.ARGS['ffmpeg_branding'], build.ARGS['proprietary_codecs'], len(build.PATCHES), *build.patched())"
         root = Path(build.__file__).parent
         for system in build.SYSTEMS:
@@ -56,11 +56,12 @@ class Build(unittest.TestCase):
             said = subprocess.run(
                 [sys.executable, "-c", look], cwd=root, env=env, check=True, capture_output=True, text=True
             ).stdout.split()
-            mac, windows = system.startswith("macos"), system.startswith("windows")
-            self.assertEqual(said[:2], ["Chromium" if mac or windows else "Chrome", "true"], system)
-            self.assertEqual(int(said[2]) > 0, mac or windows, system)
+            mac, windows, linux = (system.startswith(name) for name in ("macos", "windows", "linux"))
+            self.assertEqual(said[:2], ["Chromium", "true"], system)
+            self.assertGreater(int(said[2]), 0, system)
             self.assertEqual("../../media/filters/mac/audio_toolbox_audio_decoder.cc^" in said, mac, system)
             self.assertEqual("../../media/filters/win/media_foundation_video_decoder.cc^" in said, windows, system)
+            self.assertEqual("../../media/filters/system_ffmpeg_decoders.cc^" in said, linux, system)
 
     def test_a_decoder_in_a_library_is_found(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -105,7 +106,7 @@ class Build(unittest.TestCase):
             ):
                 build.compile_tree()
             # Our own changes are compiled on their own first, where there are any.
-            self.assertEqual(seen, [["tsconfig_build_ts.json"]] * (2 if build.PATCHES else 1))
+            self.assertEqual(seen, [["tsconfig_build_ts.json"]] * 2)
 
     def test_a_tree_comes_back_as_it_was(self):
         with tempfile.TemporaryDirectory() as folder:
