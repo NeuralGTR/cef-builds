@@ -9,21 +9,37 @@ permissions:
 
 jobs:
   try:
-    name: ${{ matrix.image }}
+    name: ${{ matrix.image }} ${{ matrix.how }} ${{ matrix.on }}
     strategy:
       fail-fast: false
       matrix:
-        image: ["ubuntu:22.04", "ubuntu:24.04", "ubuntu:26.04", "debian:12", "debian:13", "fedora:latest", "archlinux:latest", "opensuse/tumbleweed:latest"]
+        on: [ubuntu-24.04]
+        how: [""]
+        image: ["ubuntu:22.04", "debian:12", "ubuntu:24.04", "debian:13", "ubuntu:26.04", "archlinux:latest", "fedora:latest"]
+        include:
+          - { on: ubuntu-24.04, how: full, image: "fedora:latest" }
+          - { on: ubuntu-24.04, how: full, image: "opensuse/tumbleweed:latest" }
+          - { on: ubuntu-24.04-arm, image: "ubuntu:22.04" }
+          - { on: ubuntu-24.04-arm, image: "debian:13" }
+          - { on: ubuntu-24.04-arm, image: "ubuntu:26.04" }
+    runs-on: ${{ matrix.on }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false }
+      - run: docker run --rm -v "$PWD/trials:/trials:ro" ${{ matrix.image }} sh /trials/linux/run.sh ${{ matrix.how }}
+  flatpak:
+    strategy:
+      fail-fast: false
+      matrix: { runtime: ["24.08", "25.08"] }
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
         with: { persist-credentials: false }
       - run: |
-          docker run --rm -v "$PWD/trials:/trials:ro" ${{ matrix.image }} sh -c '
-            if command -v apt-get; then export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y -qq gcc libc6-dev libavcodec-dev
-            elif command -v dnf; then dnf install -y -q gcc ffmpeg-free-devel || dnf install -y -q gcc libavcodec-free-devel
-            elif command -v pacman; then pacman -Syu --noconfirm --needed gcc ffmpeg
-            else zypper -n in -l gcc "pkgconfig(libavcodec)"; fi > /tmp/log 2>&1 || tail -30 /tmp/log
-            I=$(ls -d /usr/include/libavcodec /usr/include/*/libavcodec 2>/dev/null | head -1)
-            gcc -std=gnu2x -w -O1 -I "${I%/*}" /trials/linux/try.c -o /tmp/try -ldl && /tmp/try /trials/windows/data'
+          sudo apt-get update -qq && sudo apt-get install -y -qq flatpak > /dev/null
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y --noninteractive flathub org.freedesktop.Sdk//${{ matrix.runtime }} org.freedesktop.Platform//${{ matrix.runtime }} > /dev/null
+          flatpak list --user --columns=ref
+          flatpak run --user --filesystem=$PWD --command=sh org.freedesktop.Sdk//${{ matrix.runtime }} -c 'find / -name "libavcodec.so*" 2>/dev/null; cat /etc/ld.so.conf; gcc -std=gnu2x -w -O1 trials/linux/try.c -o trials/linux/try -ldl && trials/linux/try trials/windows/data'

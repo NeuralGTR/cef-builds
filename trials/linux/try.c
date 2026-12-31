@@ -4,6 +4,8 @@
 #include <glob.h>
 #include <libavcodec/avcodec.h>
 #include <libavutil/channel_layout.h>
+#include <libavutil/opt.h>
+#include <libavutil/pixdesc.h>
 #include <libavutil/md5.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -13,7 +15,7 @@
 #define FUNCTIONS(F) F(avcodec_version) F(avcodec_configuration) F(avcodec_find_decoder_by_name) F(avcodec_alloc_context3) F(avcodec_open2) F(avcodec_send_packet) \
   F(avcodec_receive_frame) F(avcodec_flush_buffers) F(avcodec_free_context) F(avcodec_parameters_alloc) F(avcodec_parameters_to_context) F(avcodec_parameters_free) \
   F(av_packet_alloc) F(av_packet_free) F(av_new_packet) F(av_packet_unref)
-#define OF_UTIL(F) F(av_frame_alloc) F(av_frame_free) F(av_frame_unref) F(av_mallocz) F(av_md5_sum) F(av_log_set_level)
+#define OF_UTIL(F) F(av_frame_alloc) F(av_frame_free) F(av_frame_unref) F(av_mallocz) F(av_md5_sum) F(av_log_set_level) F(av_opt_set_int) F(av_get_pix_fmt)
 #define DECLARE(f) static typeof(&f) p_##f;
 FUNCTIONS(DECLARE) OF_UTIL(DECLARE)
 
@@ -37,7 +39,7 @@ static AVCodecContext* open_one(const AVCodec* codec, const void* extra, int siz
 #else
   c->ch_layout.nb_channels = channels;
 #endif
-  c->thread_count = 1;
+  if (p_av_opt_set_int(c, "threads", 3, 0) < 0) printf("threads not set\n");
   return p_avcodec_open2(c, codec, NULL) < 0 ? NULL : c;
 }
 static char sums[60000];
@@ -45,7 +47,7 @@ static void video(const char* path, const char* name, const AVCodec* codec) {
   struct packets p; if (!read_all(path, &p)) return;
   AVCodecContext* c = open_one(codec, 0, 0, 0, 0);
   if (!c) { printf("  %-12s not opened\n", name); return; }
-  AVPacket* k = p_av_packet_alloc(); AVFrame* f = p_av_frame_alloc(); int out = 0, same = 0, bad = 0, first = -1;
+  AVPacket* k = p_av_packet_alloc(); AVFrame* f = p_av_frame_alloc(); int out = 0, same = 0, bad = 0, first = -1; char order[4000] = "";
   for (int i = 0; i <= p.count; ++i) {
     if (i < p.count) { p_av_new_packet(k, p.size[i]); memcpy(k->data, p.data[i], p.size[i]); k->pts = i; if (p_avcodec_send_packet(c, k) < 0) ++bad; p_av_packet_unref(k); }
     else p_avcodec_send_packet(c, NULL);
@@ -58,11 +60,14 @@ static void video(const char* path, const char* name, const AVCodec* codec) {
         p_av_md5_sum(md5, all, w * h * 3 / 2);
         int n = sprintf(line, "%s %d ", name, out); for (int j = 0; j < 16; ++j) n += sprintf(line + n, "%02x", md5[j]);
         if (strstr(sums, line)) ++same;
+        int is = -1; for (int q = 0; q < p.count; ++q) { char t[100]; sprintf(t, "%s %d %s", name, q, strrchr(line, ' ') + 1); if (strstr(sums, t)) is = q; }
+        sprintf(order + strlen(order), " %d", is);
       }
       free(all); ++out; p_av_frame_unref(f);
     }
   }
   printf("  %-12s %d packets, %d pictures, %d the same, %d refused, first after %d\n", name, p.count, out, same, bad, first + 1);
+  if (same != out) printf("    came as%s\n", order);
 }
 static void sound(const char* path, const char* name, const AVCodec* codec) {
   struct packets p; if (!read_all(path, &p)) return;
@@ -100,6 +105,17 @@ int main(int argc, char** argv) {
   printf("layout: packet data %zu size %zu pts %zu; frame data %zu line %zu width %zu samples %zu format %zu pts %zu rate %zu; parameters extra %zu size %zu\n", offsetof(AVPacket, data), offsetof(AVPacket, size),
          offsetof(AVPacket, pts), offsetof(AVFrame, data), offsetof(AVFrame, linesize), offsetof(AVFrame, width), offsetof(AVFrame, nb_samples), offsetof(AVFrame, format), offsetof(AVFrame, pts), offsetof(AVFrame, sample_rate),
          offsetof(AVCodecParameters, extradata), offsetof(AVCodecParameters, extradata_size));
+#define AT(f) printf(" " #f "=%zu", offsetof(AVFrame, f));
+  printf("AVFrame:"); AT(extended_data) AT(height) AT(sample_aspect_ratio) AT(color_range) AT(color_primaries) AT(color_trc) AT(colorspace) AT(crop_top) AT(sample_rate) AT(buf) AT(flags)
+#if LIBAVCODEC_VERSION_INT < AV_VERSION_INT(59, 24, 100)
+  AT(channels)
+#else
+  AT(ch_layout) AT(ch_layout.nb_channels)
+#endif
+  printf("\nAVCodecParameters: type=%zu id=%zu; AVCodec: type=%zu id=%zu; H264=%d AAC=%d FLTP=%d\nformats:", offsetof(AVCodecParameters, codec_type), offsetof(AVCodecParameters, codec_id), offsetof(AVCodec, type), offsetof(AVCodec, id), AV_CODEC_ID_H264, AV_CODEC_ID_AAC, AV_SAMPLE_FMT_FLTP);
+  const char* formats[] = {"yuv420p", "yuvj420p", "yuv422p", "yuvj422p", "yuv444p", "yuvj444p", "yuv420p10le", "yuv422p10le", "yuv444p10le"};
+  for (int i = 0; i < 9; ++i) printf(" %s=%d", formats[i], p_av_get_pix_fmt(formats[i]));
+  printf("\n");
   const char* names[] = {"h264", "libopenh264", "aac", "libfdk_aac"};
   for (int n = 0; n < 4; ++n) {
     const AVCodec* one = p_avcodec_find_decoder_by_name(names[n]); printf("== %s: %s\n", names[n], one ? "there" : "NOT THERE"); if (!one) continue;
