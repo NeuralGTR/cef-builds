@@ -367,8 +367,8 @@ def compile_tree():
     os.environ["NINJA_STATUS"] = "[%p %f/%t %e] "
     os.environ["DEPOT_TOOLS_UPDATE"] = "0"
     until = time.monotonic() + left
-    # Our own changes first: a mistake in them shows within the hour, and not after most of a day.
-    state = compile_until([NINJA, "-C", OUT, *patched()], left)
+    # Our own changes first, and all of them: a mistake in them shows within the hour, and not after most of a day.
+    state = compile_until([NINJA, "-C", OUT, "-k", "0", *patched()], left)
     if state == "finished":
         state = compile_until([NINJA, "-C", OUT, *TARGETS], until - time.monotonic())
     space()

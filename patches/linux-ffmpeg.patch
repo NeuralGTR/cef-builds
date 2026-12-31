@@ -80,10 +80,10 @@ index c68f663..efdf892 100644
      return true;
 diff --git a/media/base/system_ffmpeg.cc b/media/base/system_ffmpeg.cc
 new file mode 100644
-index 0000000..b64b124
+index 0000000..12ceaa6
 --- /dev/null
 +++ b/media/base/system_ffmpeg.cc
-@@ -0,0 +1,485 @@
+@@ -0,0 +1,486 @@
 +// Not Chromium's own: added by the build that has the OS decode H.264 and AAC.
 +
 +#include "media/base/system_ffmpeg.h"
@@ -99,6 +99,7 @@ index 0000000..b64b124
 +#include <utility>
 +
 +#include "base/check.h"
++#include "base/check_op.h"
 +#include "base/compiler_specific.h"
 +#include "base/memory/ptr_util.h"
 +#include "base/numerics/safe_conversions.h"
@@ -733,10 +734,10 @@ index 629b7dc..3bce178 100644
      decoder_ = std::make_unique<FFmpegAudioDecoder>(
 diff --git a/media/filters/system_ffmpeg_decoders.cc b/media/filters/system_ffmpeg_decoders.cc
 new file mode 100644
-index 0000000..73a7dbe
+index 0000000..627c9d1
 --- /dev/null
 +++ b/media/filters/system_ffmpeg_decoders.cc
-@@ -0,0 +1,381 @@
+@@ -0,0 +1,380 @@
 +// Not Chromium's own: added by the build that has the OS decode H.264 and AAC.
 +
 +#include "media/filters/system_ffmpeg_decoders.h"
@@ -850,9 +851,8 @@ index 0000000..73a7dbe
 +    return;
 +  }
 +  // FFmpegVideoDecoder's number: three for 1080p, and more for more pixels.
-+  const int threads = GetRecommendedThreadCount(
-+      config.coded_size().GetCheckedArea().ValueOrDefault(0) /
-+      (1920 * 1080 / 3));
++  const int pixels = config.coded_size().GetCheckedArea().ValueOrDefault(0);
++  const int threads = GetRecommendedThreadCount(pixels / (1920 * 1080 / 3));
 +  decoder_ = SystemDecoder::Create(SystemCodec::kH264, config.extra_data(),
 +                                   threads, low_delay);
 +  if (!decoder_) {
