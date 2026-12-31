@@ -8,6 +8,7 @@
 #include <mfidl.h>
 #include <mftransform.h>
 #include <mmreg.h>
+#include <psapi.h>
 #include <stdio.h>
 #include <strmif.h>
 #include <wmcodecdsp.h>
@@ -18,9 +19,11 @@
 #include <fstream>
 #include <map>
 #include <set>
+#include <sstream>
 #include <string>
 #include <vector>
 #pragma comment(lib, "mfplat")
+#pragma comment(lib, "psapi")
 #pragma comment(lib, "mf")
 #pragma comment(lib, "mfuuid")
 #pragma comment(lib, "wmcodecdspuuid")
@@ -93,11 +96,12 @@ static HRESULT VideoOutput(IMFTransform* t, Picture& v) {
   }
 }
 
-static void Video(const std::filesystem::path& p, const std::map<std::string, std::string>& sums, bool low, bool threads) {
+static void Video(const std::filesystem::path& p, const std::map<std::string, std::string>& sums, bool low, bool threads, const char* trick = "") {
   std::string name = p.stem().string();
-  printf("== %s%s\n", name.c_str(), low ? " (low latency)" : "");
+  printf("== %s%s %s\n", name.c_str(), low ? " (low latency)" : "", trick);
   auto all = Read(p);
   int w, h; sscanf_s(std::string(all[0].begin(), all[0].end()).c_str(), "%dx%d", &w, &h);
+  std::vector<LONGLONG> shown; { std::istringstream l(std::string(all[0].begin(), all[0].end())); std::string size; l >> size; LONGLONG n; while (l >> n) shown.push_back(n); }
   auto t = Make(MFT_CATEGORY_VIDEO_DECODER, MFMediaType_Video, MFVideoFormat_H264);
   if (!t) return;
   ComPtr<ICodecAPI> api; t.As(&api);
@@ -113,7 +117,7 @@ static void Video(const std::filesystem::path& p, const std::map<std::string, st
   Picture v{}; if (FAILED(hr = VideoOutput(t.Get(), v))) { printf("  output type %08lx\n", hr); return; }
   t->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
   t->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
-  int got = 0, same = 0, delay = -1, fed = 0; LONGLONG last = -1; bool ordered = true; std::string bad;
+  int got = 0, same = 0, late = 0, delay = -1, fed = 0; LONGLONG last = -1; bool ordered = true; std::string bad;
   auto start = std::chrono::steady_clock::now();
   auto pump = [&]() -> HRESULT {
     for (;;) {
@@ -127,6 +131,7 @@ static void Video(const std::filesystem::path& p, const std::map<std::string, st
       if (delay < 0) delay = fed;
       ComPtr<IMFMediaBuffer> b; o.pSample->ConvertToContiguousBuffer(&b);
       LONGLONG time = -1; o.pSample->GetSampleTime(&time); if (time <= last) ordered = false; last = time;
+      if (time != (got + (*trick == 'j' ? 6 : 0)) * 1000000LL) ++late;
       BYTE* d; DWORD n; b->Lock(&d, nullptr, &n);
       int cw = v.crop.right - v.crop.left, ch = v.crop.bottom - v.crop.top; Bytes px;
       if (!got) printf("  first picture: %lu bytes, wanted %d\n", n, v.stride * v.h * 3 / 2);
@@ -135,7 +140,7 @@ static void Video(const std::filesystem::path& p, const std::map<std::string, st
         for (int y = 0; y < ch / 2; ++y) { auto* q = d + v.stride * v.h + (y + v.crop.top / 2) * v.stride + v.crop.left; px.insert(px.end(), q, q + cw); }
       }
       b->Unlock();
-      auto it = sums.find(name + " " + std::to_string(got));
+      auto it = sums.find(name + " " + std::to_string(got + (*trick == 'j' ? 6 : 0)));
       if (it != sums.end() && it->second == Md5(px)) ++same; else bad += " " + std::to_string(got);
       ++got;
       if (info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES) o.pSample->Release();
@@ -143,7 +148,10 @@ static void Video(const std::filesystem::path& p, const std::map<std::string, st
   };
   HRESULT end = S_OK;
   for (size_t i = 1; i < all.size(); ++i) {
-    auto s = Sample(all[i].data(), all[i].size(), (LONGLONG)i * 1000000, 1000000);
+    if (*trick == 'j' && i == 5) { printf("  flush %08lx\n", t->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0)); i = 7; got = 0; last = -1; }
+    if (*trick == 'b' && i == 3) for (size_t k = 8; k < all[i].size(); ++k) all[i][k] = (uint8_t)(k * 37);
+    size_t at = i - 1; LONGLONG n = shown.empty() ? (LONGLONG)at : shown[at % shown.size()] + (LONGLONG)(at / shown.size() * shown.size());
+    auto s = Sample(all[i].data(), all[i].size(), n * 1000000, 1000000);
     hr = t->ProcessInput(0, s.Get(), 0);
     if (hr == MF_E_NOTACCEPTING) { pump(); hr = t->ProcessInput(0, s.Get(), 0); }
     if (FAILED(hr)) { printf("  input %zu: %08lx\n", i, hr); break; }
@@ -152,7 +160,7 @@ static void Video(const std::filesystem::path& p, const std::map<std::string, st
   }
   t->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0); end = pump();
   double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-  printf("  %zu in, %d out, %d as FFmpeg's, first after %d, times in order %d, end %08lx, %.0f ms%s%s\n", all.size() - 1, got, same, delay, ordered, end, ms, bad.empty() ? "" : ", other:", bad.c_str());
+  printf("  %zu in, %d out, %d as FFmpeg's, first after %d, times in order %d, %d with another time, end %08lx, %.0f ms%s%s\n", all.size() - 1, got, same, delay, ordered, late, end, ms, bad.empty() ? "" : ", other:", bad.c_str());
 }
 
 static void Audio(const std::filesystem::path& p) {
@@ -213,13 +221,27 @@ static void Audio(const std::filesystem::path& p) {
   for (auto n : sizes) printf(" %zu", n); printf("\n");
 }
 
+// The libraries that came in since the last time.
+static void Loaded(const char* after) {
+  static std::set<std::string> known;
+  HMODULE all[1024]; DWORD n = 0; EnumProcessModules(GetCurrentProcess(), all, sizeof all, &n);
+  printf("loaded after %s:", after);
+  for (DWORD i = 0; i < n / sizeof(HMODULE); ++i) { char name[MAX_PATH]; GetModuleBaseNameA(GetCurrentProcess(), all[i], name, MAX_PATH); if (known.insert(name).second) printf(" %s", name); }
+  printf("\n");
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
   CoInitializeEx(nullptr, COINIT_MULTITHREADED);
   printf("MFStartup %08lx\n", MFStartup(MF_VERSION, MFSTARTUP_LITE));
+  Loaded("start");
   std::filesystem::path dir = argc > 1 ? argv[1] : "data";
   std::map<std::string, std::string> sums; std::ifstream f(dir / "sums.txt"); std::string a, b, c;
   while (f >> a >> b >> c) sums[a + " " + b] = c;
+  Audio(dir / "lc-stereo.a"); Loaded("sound");
+  Video(dir / "high-360.v", sums, false, false); Loaded("video");
+  Video(dir / "high-360.v", sums, false, false, "jump"); Video(dir / "high-360.v", sums, false, false, "broken");
+  Loaded("both");
   for (auto& e : std::filesystem::directory_iterator(dir)) {
     if (e.path().extension() == ".a") Audio(e.path());
     if (e.path().extension() == ".v") { Video(e.path(), sums, false, false); Video(e.path(), sums, true, true); }
