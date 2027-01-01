@@ -2,8 +2,8 @@
 
 Builds of the [Chromium Embedded Framework](https://github.com/chromiumembedded/cef) (CEF) that play MP4 video, for the
 built-in browser of [NeuralGTR](https://github.com/NeuralGTR/NeuralGTR)'s coming native desktop app. The CEF project's
-[own builds](https://cef-builds.spotifycdn.com/index.html) leave these formats out. Nothing else is changed: the sources are CEF's and
-Chromium's, at the version in `VERSION`.
+[own builds](https://cef-builds.spotifycdn.com/index.html) leave these formats out. The sources are CEF's and Chromium's, at the version in
+`VERSION`, with the changes in `patches/`, which are only about these formats.
 
 | System | Built on | Hours, on GitHub's free machines | Parts |
 | --- | --- | --- | --- |
@@ -14,9 +14,9 @@ Chromium's, at the version in `VERSION`.
 | `windows64` | `windows-2022` | 32 to 40 | 7 to 8 |
 | `windowsarm64` | the same, for the other processor | 50 to 60 | 10 to 12 |
 
-**Only `macosarm64` was ever built.** The other hours are estimates: for Linux and Windows from what
+**All but `macosx64` have been built.** The hours without "measured" are still the estimates from before that, from what
 [ungoogled-chromium](https://github.com/ungoogled-software)'s public builds of Chromium took on the same machines in December 2026, with some room, as
-CEF is a little more than Chromium. Whether the disk is large enough there will show in the first minutes: a build needs 60 GB, and stops if there is less.
+CEF is a little more than Chromium. A build needs 60 GB of disk, and stops in the first minutes if there is less.
 
 - **Processors:** Google gives out its compiler for x64 on Windows and Linux, so what is for ARM is built there too. CEF's own scripts can do that.
 - **Windows is built on Windows.** Chromium can be built for it on Linux, but only with files of Visual Studio and the Windows SDK, packed up on a Windows
@@ -47,11 +47,12 @@ A part that fails keeps its tree for five days. After a repair, start **Build** 
 number, and it goes on from there. For a machine that was lost, "Re-run failed jobs" is enough.
 
 **Publish** puts the archive of a finished run into the release of its version. It is started by hand for each system, after the archive has been tried,
-and never replaces a published file.
+and never replaces a published file. When the same version is built again with other changes of ours, count `REVISION` up first: its files get a release of their own,
+such as `<version>-2`.
 
 ## A new version
 
-Write it into `VERSION`, as CEF names it (`158.0.7+g8900448+chromium-158.0.8127.108`). A new branch of CEF can need another
+Write it into `VERSION`, as CEF names it (`158.0.7+g8900448+chromium-158.0.8127.108`), and 1 into `REVISION`. A new branch of CEF can need another
 Xcode: see CEF's [branches and building](https://chromiumembedded.github.io/cef/branches_and_building) and `XCODE` in `build.py`.
 The same page names the Windows SDK (`WINDOWS_SDK`). GitHub's machines don't have it, so each part installs it from Microsoft, and only when Microsoft signed it.
 

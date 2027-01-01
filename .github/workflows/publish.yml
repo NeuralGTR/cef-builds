@@ -1,6 +1,7 @@
 name: Publish
 
-# Puts the archive of a finished build into the release named after its version, beside those of other systems. Started by
+# Puts the archive of a finished build into the release named after its version, beside those of other systems. Another build
+# of the same version, with other changes of ours, gets a release of its own (`REVISION`). Started by
 # hand for each, once the archive has been tried.
 on:
   workflow_dispatch:
@@ -40,8 +41,11 @@ jobs:
           SYSTEM: ${{ inputs.system }}
         run: |
           version="$(cat VERSION)"
+          revision="$(cat REVISION)"
+          release="$version"
+          if [ "$revision" != 1 ]; then release="$version-$revision"; fi
           (cd result && sha256sum --check ./*.sha256 && test -f "cef_binary_${version}_${SYSTEM}_minimal.tar.bz2")
-          gh release view "$version" > /dev/null ||
-            gh release create "$version" --target "$GITHUB_SHA" --title "CEF $version" --notes-file RELEASE.md
+          gh release view "$release" > /dev/null ||
+            gh release create "$release" --target "$GITHUB_SHA" --title "CEF $release" --notes-file RELEASE.md
           # A file that is there already makes this fail: a published one is never replaced.
-          gh release upload "$version" result/*
+          gh release upload "$release" result/*
