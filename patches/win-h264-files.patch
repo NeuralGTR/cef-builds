@@ -1,0 +1,27 @@
+diff --git a/media/filters/offloading_video_decoder.cc b/media/filters/offloading_video_decoder.cc
+--- a/media/filters/offloading_video_decoder.cc
++++ b/media/filters/offloading_video_decoder.cc
+@@ -188,6 +188,12 @@
+   }
+ }
+ 
++bool OffloadingVideoDecoder::NeedsBitstreamConversion() const {
++  // Static as well, and safe from any thread. Without it H.264 from a file
++  // would reach the wrapped decoder in a form that it can't read.
++  return helper_->decoder()->NeedsBitstreamConversion();
++}
++
+ int OffloadingVideoDecoder::GetMaxDecodeRequests() const {
+   // If we're offloading, try to parallelize decodes as well. Take care when
+   // adjusting this number as it may dramatically increase memory usage and
+diff --git a/media/filters/offloading_video_decoder.h b/media/filters/offloading_video_decoder.h
+--- a/media/filters/offloading_video_decoder.h
++++ b/media/filters/offloading_video_decoder.h
+@@ -100,6 +100,7 @@
+                   const WaitingCB& waiting_cb) override;
+   void Decode(scoped_refptr<DecoderBuffer> buffer, DecodeCB decode_cb) override;
+   void Reset(base::OnceClosure reset_cb) override;
++  bool NeedsBitstreamConversion() const override;
+   int GetMaxDecodeRequests() const override;
+ 
+  private:

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Builds the Chromium Embedded Framework so that it plays H.264 and AAC, in steps that fit into GitHub's jobs.
 
-    build.py prepare | fetch | compile | check | package | pack | unpack
+    build.py prepare | fetch | patch | compile | check | package | pack | unpack
 
 `compile` stops by itself before the job's time is up. `pack` then puts the whole tree into files, and the next job goes
 on after `unpack`. README.md says how the jobs hang together. Only the standard library is used.
@@ -82,7 +82,14 @@ WINDOWS_SDK_PARTS = ["DesktopCPPx86", "DesktopCPPx64", "DesktopCPParm64", "Windo
 # with these patches it does so for all H.264 and AAC. On Linux the system's own FFmpeg does, where there is one.
 PATCHES = {
     "darwin": ["settings.patch", "demux-aac.patch", "mac-aac.patch", "mac-h264.patch", "decode-files.patch"],
-    "win32": ["settings.patch", "demux-aac.patch", "win-aac.patch", "win-h264.patch", "decode-files.patch"],
+    "win32": [
+        "settings.patch",
+        "demux-aac.patch",
+        "win-aac.patch",
+        "win-h264.patch",
+        "decode-files.patch",
+        "win-h264-files.patch",
+    ],
     "linux": ["settings.patch", "demux-aac.patch", "linux-ffmpeg.patch"],
 }[SYSTEM.host]
 
@@ -297,10 +304,25 @@ def fetch():
 
 
 def patch():
-    """Our own changes to Chromium. Git says no when one doesn't fit any more."""
-    for name in PATCHES:
-        run("git", "apply", "--check", HERE / "patches" / name, cwd=SOURCE)
-        run("git", "apply", HERE / "patches" / name, cwd=SOURCE)
+    """Our own changes to Chromium. Git says no when one doesn't fit any more. A tree that is taken over has them already, and gets
+    those that were added to the end of the list since."""
+    files = [HERE / "patches" / name for name in PATCHES]
+
+    def are_in(some):
+        """Whether each can be undone, the last first, in a copy of the files they are about."""
+        with tempfile.TemporaryDirectory() as copy:
+            for path in {p for file in some for p in re.findall(r"^\+\+\+ b/(.+)$", file.read_text(), re.MULTILINE)}:
+                if (SOURCE / path).exists():
+                    Path(copy, path).parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(SOURCE / path, Path(copy, path))
+            undo = (["git", "apply", "-R", str(file)] for file in reversed(some))
+            return all(subprocess.run(u, cwd=copy, check=False, capture_output=True).returncode == 0 for u in undo)
+
+    there = next(n for n in range(len(files), -1, -1) if are_in(files[:n]))
+    print(f"{there} of {len(files)} changes are in the tree", flush=True)
+    for file in files[there:]:
+        run("git", "apply", "--check", file, cwd=SOURCE)
+        run("git", "apply", file, cwd=SOURCE)
 
 
 def patched():
@@ -552,7 +574,7 @@ def unpack():
 
 
 STEPS = {
-    "prepare": prepare, "fetch": fetch, "compile": compile_tree, "check": check,
+    "prepare": prepare, "fetch": fetch, "patch": patch, "compile": compile_tree, "check": check,
     "package": package, "pack": pack, "unpack": unpack,
 }  # fmt: skip
 

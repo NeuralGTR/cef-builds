@@ -51,6 +51,9 @@ jobs:
           github-token: ${{ github.token }}
       - if: env.GOES_ON == 'true'
         run: python build.py unpack
+      # A repaired run goes on with the change that repairs it.
+      - if: env.GOES_ON == 'true'
+        run: python build.py patch
       - id: compile
         run: python build.py compile
       - if: steps.compile.outputs.state == 'finished'

@@ -35,7 +35,7 @@ A job on GitHub's machines may run for six hours, and Chromium takes longer. So 
 
 The system decodes H.264 and AAC, and no decoder for them is built in. Chromium by itself has the system decode H.264 only
 where its hardware can, and of AAC only one rare kind. Our changes for that are in `patches/`; the first part makes them to Chromium's sources and compiles them before all else.
-On Windows, `win-h264.patch` adds a decoder that uses Windows' own software one, for videos that the graphics card doesn't take and for computers without one.
+On Windows, `win-h264.patch` adds a decoder that uses Windows' own software one, for videos that the graphics card doesn't take and for computers without one. `win-h264-files.patch` lets it get H.264 from files in the form it reads.
 It takes no video smaller than 64x64, and Windows has no AAC with 7.1 channels. `trials/windows` shows what Windows' decoders do with small streams, without Chromium
 (`try-windows.yml`). Windows N has no decoders without Microsoft's Media Feature Pack, and plays neither format until that is installed.
 On Linux, `linux-ffmpeg.patch` loads the FFmpeg that the system has (4.4 to 9.1) before the sandbox of the pages closes, and decodes with it in the page's own process.

@@ -47,6 +47,34 @@ class Build(unittest.TestCase):
             0,
         )
 
+    def test_a_tree_that_is_taken_over_gets_the_changes_that_are_new(self):
+        """The second change is in the same file as the first, so the first alone can't be told any more."""
+
+        def change(before, after):
+            return f"diff --git a/a.cc b/a.cc\n--- a/a.cc\n+++ b/a.cc\n@@ -1,3 +1,3 @@\n one\n-{before}\n+{after}\n three\n"
+
+        with tempfile.TemporaryDirectory() as folder:
+            here, source = Path(folder, "here"), Path(folder, "source")
+            (here / "patches").mkdir(parents=True)
+            source.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=source, check=True)
+            file = source / "a.cc"
+            file.write_bytes(b"one\ntwo\nthree\n")
+            words = ["two", "2", "zwei", "deux"]
+            names = [f"{n}.patch" for n in range(3)]
+            for name, before, after in zip(names, words, words[1:]):
+                (here / "patches" / name).write_bytes(change(before, after).encode())
+            for known, word in ((2, "zwei"), (2, "zwei"), (3, "deux"), (3, "deux")):
+                with mock.patch.multiple(build, HERE=here, SOURCE=source, PATCHES=names[:known]):
+                    build.patch()
+                self.assertEqual(file.read_bytes(), f"one\n{word}\nthree\n".encode())
+            file.write_bytes(b"one\nother\nthree\n")
+            with (
+                mock.patch.multiple(build, HERE=here, SOURCE=source, PATCHES=names),
+                self.assertRaises(subprocess.CalledProcessError),
+            ):
+                build.patch()
+
     def test_the_system_decodes_and_no_decoder_is_built_in(self):
         """Each build has the changes that make FFmpeg's decoders needless, and not those decoders."""
         look = "import build; print(build.ARGS['ffmpeg_branding'], build.ARGS['proprietary_codecs'], len(build.PATCHES), *build.patched())"
