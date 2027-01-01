@@ -58,6 +58,9 @@ class Build(unittest.TestCase):
             (here / "patches").mkdir(parents=True)
             source.mkdir()
             subprocess.run(["git", "init", "-q"], cwd=source, check=True)
+            # As prepare_windows() has it.
+            as_it_is = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.autocrlf", "GIT_CONFIG_VALUE_0": "false"}
+            self.enterContext(mock.patch.dict(os.environ, as_it_is))
             file = source / "a.cc"
             file.write_bytes(b"one\ntwo\nthree\n")
             words = ["two", "2", "zwei", "deux"]
